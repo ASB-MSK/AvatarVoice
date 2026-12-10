@@ -54,9 +54,10 @@ from inference import InferenceAgent
 from voicechat.rings import AudioRing, VideoRing, FeatureRing
 from voicechat.face_crop import FaceCropper
 from voicechat.vad import VADWorker, TurnDetectorConfig
-from voicechat.stt import WhisperSTT, ParakeetSTT
+from voicechat.denoise import MicDenoiser, get_engine as denoise_prewarm
+from voicechat.stt import WhisperSTT, ParakeetSTT, WhisperMLXSTT
 from voicechat.llm import VLLMClient
-from voicechat.tts import PhononTTS, resample_24k_to_48k
+from voicechat.tts import PhononTTS, MultiTTS, resample_24k_to_48k
 from voicechat.reply_pipeline import reply_pipeline
 from voicechat.avatar_worker import AvatarWorker
 
@@ -149,16 +150,31 @@ def init_singletons_mlx(avatar_ref_path: str = None):
     AGENT = types.SimpleNamespace(data_processor=dp, G=None)
     FACE_CROPPER = None
 
-    log.info("loading Parakeet STT (MLX)")
-    STT = ParakeetMLXSTT()
-    log.info("loading Phonon TTS")
-    TTS = PhononTTS()
+    log.info("loading Whisper large-v3-turbo STT (MLX, multilingual)")
+    STT = WhisperMLXSTT()
+    log.info("loading Phonon (en) + Piper (ru) TTS")
+    TTS = MultiTTS()
+    TTS.set_gender(CURRENT_AVATAR.get("gender", "female"))
+    if hasattr(TTS, "set_ru_voice"):
+        TTS.set_ru_voice(CURRENT_AVATAR.get("voice"))
     log.info("creating LLM client")
     LLM = VLLMClient(model=os.environ.get("AF_LLM_MODEL", "mlx-community/Qwen3-4B-Instruct-2507-4bit"),
                      base_url=os.environ.get("AF_LLM_BASE_URL", "http://localhost:8000/v1"))
     LLM.warmup()
+    _apply_prompt()
+    LLM.reset()
+    # Долговременная память аватара с автосжатием (аналог памяти Hermes-агента):
+    # ходы диалога копятся в буфере и уплотняются моделью в блок заметок с жёстким
+    # лимитом; блок добавляется к системному промпту каждого ответа.
+    global MEM
+    from voicechat.memstore import AvatarMemory
+    MEM = AvatarMemory(LLM)
+    MEM.set_avatar(CURRENT_AVATAR["id"])
+    LLM.memory_text = MEM.text
+    LLM.on_turn = MEM.observe
+    log.info(f"LLM ready, persona={CURRENT_AVATAR['name']}")
 
-    ref_path = avatar_ref_path or str(ROOT / "data/rumi.jpg")
+    ref_path = avatar_ref_path or str(ROOT / "data" / CURRENT_AVATAR["file"])
     log.info(f"preprocessing avatar ref: {ref_path}")
     AVATAR_REF_TENSOR = _preprocess_avatar(ref_path)
 
@@ -329,11 +345,19 @@ class Session:
         self.t0 = time.monotonic()
         self.user_audio_ring = AudioRing(capacity_seconds=30.0, sample_rate=16000)
         self.user_video_ring = VideoRing(capacity_seconds=30.0, fps=25)
+        # Freshest full-size webcam RGB frame (reference only, no copy in the
+        # hot path). Single writer: consume_webcam; read on vision questions.
+        self.last_raw_frame: np.ndarray | None = None
         # LLM + TTS run faster than realtime, so a whole reply is scheduled ahead of
         # playback: these grow to hold it (~115 KB per second of queued speech), and
         # the avatar worker releases what has played (AvatarWorker._release_played).
         self.avatar_audio_feat_ring = FeatureRing(capacity_seconds=None, fps=25, dim=512)
-        self.avatar_audio_pcm_ring  = AudioRing(capacity_seconds=None, sample_rate=16000)
+        # PCM travels at 48 kHz (the WebRTC output rate). Each phrase is
+        # resampled ONCE offline in the worker; the pacer reads native 48k
+        # chunks. A rate-aware ring keeps barge-in/release in seconds, so no
+        # other logic changes. (Was 16k + per-20ms resample_poly → chunk-edge
+        # clicks + 8 kHz bandwidth ceiling.)
+        self.avatar_audio_pcm_ring  = AudioRing(capacity_seconds=None, sample_rate=48000)
         # Tiny jitter buffer (~200 ms). Worker's blocking put + wall-clock
         # pacing keeps the pipeline synced to realtime; the queue just
         # absorbs typical per-block variance (we see 100-200 ms spikes).
@@ -341,6 +365,10 @@ class Session:
         self.out_video_q: queue.Queue = queue.Queue(maxsize=5)
         self._tasks: list[asyncio.Task] = []
         self.reply_task: asyncio.Task | None = None
+        # Merge-window state (per-avatar, see AVATAR_CATALOG["turn"].merge_window_s):
+        # fragments of one utterance accumulate here before a single reply starts.
+        self.pending_parts: list[str] = []
+        self.pending_flush: asyncio.Task | None = None
         self.worker: AvatarWorker | None = None
         self.vad: VADWorker | None = None
         self.chat_ch = None   # RTCDataChannel; set from pc.on("datachannel")
@@ -380,6 +408,9 @@ class Session:
     async def close(self):
         if self.reply_task and not self.reply_task.done():
             self.reply_task.cancel()
+        if self.pending_flush and not self.pending_flush.done():
+            self.pending_flush.cancel()
+        self.pending_parts = []
         if self.worker:
             self.worker.end_session()
         for t in self._tasks:
@@ -390,6 +421,7 @@ class Session:
         # Drop LLM conversation history so the next session starts fresh.
         if LLM is not None:
             LLM.reset()
+        _reset_person()
 
 
 # ---------- Inbound track consumers ----------
@@ -408,7 +440,8 @@ def mic_start_ts(ring: AudioRing, start_ts: float) -> float | None:
 
 async def consume_mic(track: MediaStreamTrack, session: Session):
     resampler = av.AudioResampler(format="flt", layout="mono", rate=16000)
-    log.info(f"[{session.id}] mic consumer started")
+    den = MicDenoiser()  # inert no-op unless models/dpdfnet_baseline_bt_fp32.onnx exists and AF_DENOISE=1
+    log.info(f"[{session.id}] mic consumer started (denoise={'on' if den.active else 'off'})")
     while True:
         try:
             frame = await track.recv()
@@ -422,8 +455,18 @@ async def consume_mic(track: MediaStreamTrack, session: Session):
             dur = samples.size / 16000.0
             # When muted, write zeros rather than dropping the frame — keeps
             # ring.write_ts advancing so VAD doesn't stall on the wait loop.
+            # Muted frames bypass the denoiser so its stream state doesn't
+            # "learn" the injected zeros as signal.
             if session.mic_muted:
-                samples = np.zeros_like(samples)
+                session.user_audio_ring.write(np.zeros_like(samples), start_ts=mic_start_ts(session.user_audio_ring, ts - dur))
+                continue
+            if den.active:
+                samples = await den.aprocess(samples)
+                if samples.size == 0: continue
+                # <=10ms denoiser holdback stays inside MIC_JITTER_S, so
+                # mic_start_ts still appends contiguously; real dropouts
+                # keep zero-filling.
+                dur = samples.size / 16000.0
             session.user_audio_ring.write(samples, start_ts=mic_start_ts(session.user_audio_ring, ts - dur))
 
 
@@ -447,6 +490,7 @@ async def consume_webcam(track: MediaStreamTrack, session: Session):
         cropping = True
         try:
             img = frame.to_ndarray(format="rgb24")
+            session.last_raw_frame = img
             crop = await loop.run_in_executor(FACE_CROPPER._executor, FACE_CROPPER.crop, img)
             if crop is None:
                 continue
@@ -598,10 +642,7 @@ class AvatarAudioTrack(MediaStreamTrack):
             start = last_end
             end = start + chunk_s
             last_end = end
-            samples_16k = self.session.avatar_audio_pcm_ring.read_window(start, end)
-            # Resample 16k → 48k
-            samples_48k = _scipy_signal.resample_poly(
-                samples_16k, up=3, down=1).astype(np.float32)
+            samples_48k = self.session.avatar_audio_pcm_ring.read_window(start, end)
             if samples_48k.size < self.FRAME_SAMPLES_48K:
                 samples_48k = np.pad(samples_48k, (0, self.FRAME_SAMPLES_48K - samples_48k.size))
             else:
@@ -653,9 +694,53 @@ class AvatarAudioTrack(MediaStreamTrack):
 
 
 # ---------- VAD event wiring ----------
+def _start_reply(session: "Session", text: str) -> None:
+    """Launch the answer pipeline for the (possibly merged) user turn."""
+    session.chat("you", text)
+    # Stream avatar text per-phrase as it's queued for speech; keeps the
+    # transcript in sync even if barge-in cancels mid-reply.
+    session.reply_task = asyncio.create_task(reply_pipeline(
+        text, LLM, TTS, AGENT.G,
+        feat_ring=session.avatar_audio_feat_ring,
+        pcm_ring=session.avatar_audio_pcm_ring,
+        now_fn=session.now,
+        worker=AVATAR_WORKER,
+        on_phrase=lambda phrase: session.chat("avatar", phrase),
+        raw_frame=session.last_raw_frame,
+        avatar_id=CURRENT_AVATAR.get("id", ""),
+    ))
+
+
 def make_vad(session: Session) -> VADWorker:
+    # Per-avatar turn behavior, snapshotted at session creation
+    # (/set-avatar takes effect on the NEXT session, same as the persona).
+    turn = _avatar_turn()
+    merge_s = float(turn["merge_window_s"])
+
+    def _flush_pending(sess: "Session") -> None:
+        if sess.pending_flush and not sess.pending_flush.done():
+            sess.pending_flush.cancel()
+        sess.pending_flush = None
+        parts, sess.pending_parts = sess.pending_parts, []
+        text = " ".join(parts).strip()
+        if text:
+            log.info(f"[{sess.id}] merged turn ({len(parts)} fragments): {text[:80]!r}")
+            _start_reply(sess, text)
+
+    async def _pending_timer(sess: "Session", delay: float) -> None:
+        try:
+            await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            return
+        _flush_pending(sess)
+
     async def on_sos(ts):
         log.info(f"[{session.id}] start-of-speech @ {ts:.2f}")
+        # Merge window: the user resumed before we answered — keep collecting,
+        # the flush timer restarts on the next turn-complete.
+        if merge_s > 0 and session.pending_parts and session.pending_flush \
+                and not session.pending_flush.done():
+            session.pending_flush.cancel()
         if not session.barge_in_enabled:
             log.info(f"[{session.id}] SOS ignored: barge-in disabled")
             return
@@ -675,7 +760,7 @@ def make_vad(session: Session) -> VADWorker:
 
     async def on_done(audio: np.ndarray, start_ts: float, end_ts: float):
         log.info(f"[{session.id}] turn complete: {end_ts - start_ts:.2f}s audio")
-        # STT → reply_pipeline
+        # STT → reply_pipeline (or into the merge buffer, see merge_window_s)
         try:
             text = await STT.transcribe(audio)
         except Exception:
@@ -683,27 +768,36 @@ def make_vad(session: Session) -> VADWorker:
             return
         if not text.strip():
             return
-        session.chat("you", text)
-        # Stream avatar text per-phrase as it's queued for speech; keeps the
-        # transcript in sync even if barge-in cancels mid-reply.
-        session.reply_task = asyncio.create_task(reply_pipeline(
-            text, LLM, TTS, AGENT.G,
-            feat_ring=session.avatar_audio_feat_ring,
-            pcm_ring=session.avatar_audio_pcm_ring,
-            now_fn=session.now,
-            worker=AVATAR_WORKER,
-            on_phrase=lambda phrase: session.chat("avatar", phrase),
-        ))
+        if merge_s <= 0:
+            _start_reply(session, text.strip())
+            return
+        parts = session.pending_parts
+        _norm = lambda s: s.strip().lower().rstrip(".!?…")
+        if not (parts and _norm(parts[-1]) == _norm(text)):   # STT echo of same fragment
+            parts.append(text.strip())
+        log.info(f"[{session.id}] fragment {len(parts)}: {text.strip()[:60]!r} "
+                 f"(flush in {merge_s:.1f}s)")
+        if len(parts) >= 6:   # hard cap: never wait on a running monologue
+            _flush_pending(session)
+        else:
+            if session.pending_flush and not session.pending_flush.done():
+                session.pending_flush.cancel()
+            session.pending_flush = asyncio.create_task(_pending_timer(session, merge_s))
 
     vad_cls = VADWorker
     if BACKEND == "tinygrad":
         from tinygrad_backend.app import make_vad as vad_cls
+    vcfg = TurnDetectorConfig()
+    if turn["vad_exit_speech_frames"]:
+        vcfg.exit_speech_frames = int(turn["vad_exit_speech_frames"])
+    if turn["vad_smart_turn_prob"]:
+        vcfg.smart_turn_prob_threshold = float(turn["vad_smart_turn_prob"])
     return vad_cls(
         audio_ring=session.user_audio_ring,
         smart_turn_onnx_path=str(ROOT / "voicechat/models/smart-turn-v3.2-cpu.onnx"),
         on_start_of_speech=on_sos,
         on_turn_complete=on_done,
-        config=TurnDetectorConfig(),
+        config=vcfg,
         logger_tag=f"vad-{session.id}",
     )
 
@@ -754,15 +848,372 @@ async def memory_stats(request):
     return web.json_response(out)
 
 
+async def dialog_memory(request):
+    """Состояние долговременной памяти аватара (уплотнённый блок заметок)."""
+    if MEM is None:
+        return web.json_response({"error": "memory not initialized"}, status=409)
+    return web.json_response(MEM.status())
+
+
+async def memory_flush(request):
+    """Принудительно уплотнить накопленный буфер (ждёт завершения модели)."""
+    if MEM is None:
+        return web.json_response({"error": "memory not initialized"}, status=409)
+    if MEM.pending:
+        snap, MEM.pending = MEM.pending, []
+        try:
+            await MEM.compact_now(MEM.avatar_id, snap)
+        except Exception as e:
+            return web.json_response({"error": str(e), **MEM.status()}, status=502)
+    return web.json_response(MEM.status())
+
+
 # Portrait sources: data/CREDITS.md. "gender" picks the TTS voice and the persona prompt.
 AVATAR_CATALOG = [
     {"id": "rumi",  "file": "rumi.jpg",  "name": "Rumi",  "gender": "female"},
     {"id": "vicky", "file": "vicky.jpg", "name": "Vicky", "gender": "female"},
     {"id": "ken",   "file": "ken.jpg",   "name": "Ken",   "gender": "male"},
     {"id": "amber", "file": "amber.jpg", "name": "Amber", "gender": "female"},
+    {"id": "alina", "file": "alina.jpg", "name": "Alina", "gender": "female",
+     "voice": "vivian"},
+    {"id": "evrika", "file": "evrika.jpg", "name": "Эврика", "gender": "female",
+     "voice": "vivian"},
+    # Ася-гид: диалог в киоске, где гостей перебивают на каждом слуху —
+    # для неё включён «бережный» режим ведения хода (см. DEFAULT_TURN).
+    # Остальные аватары ключ "turn" не задают и работают по-прежнему.
+    {"id": "guide", "file": "guide.jpg", "name": "Ася", "gender": "female",
+     "voice": "vivian",
+     "turn": {
+         "merge_window_s": 1.3,           # склейка обрывков речи в один вопрос
+         "vad_exit_speech_frames": 10,    # тишина до конца реплики ~320 мс (дефолт 190)
+         "vad_smart_turn_prob": 0.65,     # строже решение модели «уже договорил»
+         "record_interrupted": True,      # прерванные ходы — в историю, без повторов
+         "max_tokens": 260,               # жёсткий потолок длины ответа вслух
+     }},
 ]
+
+# Поведение голосового хода по аватару. Ключи (все необязательные):
+#   merge_window_s          — пауза в секундах после огрызка реплики, в течение
+#                             которой новые огрызки присоединяются к тому же
+#                             вопросу, а ответ запускается один раз. 0 = запуск
+#                             сразу по каждому фрагменту (историческое поведение).
+#   vad_exit_speech_frames  — сколько 32-мс чанков тишины ждать перед вопросом
+#                             модели Smart Turn «договорил или нет». None = дефолт VAD.
+#   vad_smart_turn_prob     — порог уверенности Smart Turn. None = дефолт VAD.
+#   record_interrupted      — записывать прерванные перебиванием обмены в историю
+#                             LLM (иначе модель их «не помнит» и зацикливается).
+#   max_tokens              — потолок генерации на ответ этому аватару. None = env.
+DEFAULT_TURN = {
+    "merge_window_s": 0.0,
+    "vad_exit_speech_frames": None,
+    "vad_smart_turn_prob": None,
+    "record_interrupted": False,
+    "max_tokens": None,
+}
+
+# ── Persistent avatar store ( edited/created through the admin UI ) ──────────
+# Built-in entries above are defaults; user changes and new avatars live in
+# ~/.avatarvoice/avatars.json and are merged into AVATAR_CATALOG at startup.
+AVATAR_STORE = Path(os.path.expanduser("~/.avatarvoice/avatars.json"))
+
+
+def _load_avatar_store():
+    try:
+        data = json.loads(AVATAR_STORE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return
+    except Exception:
+        log.exception("avatars.json unreadable — built-in catalog only")
+        return
+    for ov in data.get("avatars", []):
+        aid = ov.get("id")
+        if not aid:
+            continue
+        entry = next((a for a in AVATAR_CATALOG if a["id"] == aid), None)
+        if entry is None:
+            AVATAR_CATALOG.append(ov)
+        else:
+            entry.update(ov)
+    log.info("avatar store: %d persisted entries merged", len(data.get("avatars", [])))
+
+
+def _save_avatar_store():
+    keep = [a for a in AVATAR_CATALOG if a.get("custom") or a.get("_edited")]
+    AVATAR_STORE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = AVATAR_STORE.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"avatars": keep}, ensure_ascii=False, indent=2),
+                   encoding="utf-8")
+    tmp.replace(AVATAR_STORE)
+
+
+def _avatar_by_id(avatar_id):
+    return next((a for a in AVATAR_CATALOG if a["id"] == avatar_id), None)
+
+
+def _avatar_public(entry: dict) -> dict:
+    out = {k: v for k, v in entry.items() if not k.startswith("_") and k != "persona"}
+    out["has_persona"] = bool((entry.get("persona") or "").strip())
+    out["photo"] = (ROOT / "data" / entry["file"]).exists()
+    out["active"] = entry["id"] == CURRENT_AVATAR.get("id")
+    try:
+        from voicechat import rag
+        out["kb_chunks"] = rag.kb_stats(entry["id"])["chunks"]
+    except Exception:
+        out["kb_chunks"] = 0
+    return out
+
+
+_TRANS = {'а': 'a', 'б': 'b', 'в': 'v', 'г': 'g', 'д': 'd', 'е': 'e', 'ё': 'e',
+          'ж': 'zh', 'з': 'z', 'и': 'i', 'й': 'y', 'к': 'k', 'л': 'l', 'м': 'm',
+          'н': 'n', 'о': 'o', 'п': 'p', 'р': 'r', 'с': 's', 'т': 't', 'у': 'u',
+          'ф': 'f', 'х': 'h', 'ц': 'ts', 'ч': 'ch', 'ш': 'sh', 'щ': 'sch',
+          'ъ': '', 'ы': 'y', 'ь': '', 'э': 'e', 'ю': 'yu', 'я': 'ya'}
+
+
+def _slug(raw: str) -> str:
+    import re as _re
+    s = "".join(_TRANS.get(c, c) for c in (raw or "").strip().lower())
+    s = _re.sub(r"[^a-z0-9_-]+", "-", s).strip("-")[:40]
+    return s or f"av-{int(time.time())}"
+
+
+VOICE_CATALOG = {
+    "silero": [
+        {"id": "xenia",   "gender": "female", "label": "Ксения — молодой женский, светлый"},
+        {"id": "baya",    "gender": "female", "label": "Бая — женский, тёплый"},
+        {"id": "kseniya", "gender": "female", "label": "Ксения (alt) — женский, ровный"},
+        {"id": "aidar",   "gender": "male",   "label": "Айдар — мужской, низкий"},
+        {"id": "eugene",  "gender": "male",   "label": "Евгений — мужской, спокойный"},
+    ],
+    "qwen3": [
+        {"id": "vivian", "gender": "female", "label": "Vivian — женский"},
+        {"id": "dylan",  "gender": "male",   "label": "Dylan — мужской"},
+        {"id": "clone_cb",   "gender": "female",
+         "label": "Ася — клон (Chatterbox, размеренная)"},
+        {"id": "clone_cb25", "gender": "female",
+         "label": "Ася — клон (Chatterbox, живая)"},
+        {"id": "clone_q3",   "gender": "female",
+         "label": "Ася — клон (Qwen3)"},
+        {"id": "clone_evcb", "gender": "female",
+         "label": "Алина — клон (Chatterbox, живая)"},
+        {"id": "clone_evq3", "gender": "female",
+         "label": "Алина — клон (Qwen3)"},
+    ],
+}
+
+
+def _ru_engine_key() -> str:
+    cls = type(TTS.ru).__name__ if (TTS is not None and hasattr(TTS, "ru")) else ""
+    return {"SileroTTS": "silero", "Qwen3RuTTS": "qwen3"}.get(cls, "silero")
+
+
+MALE_SELF_GENDER_RULE = (
+    "О СЕБЕ: ты мужчина; о себе говори только в мужском роде "
+    "(«я сказал», «я не расслышал», «я записал»); женские формы о себе запрещены. "
+    "Это не зависит от пола собеседника."
+)
+
+_load_avatar_store()
+
+# Эврика — персональная легенда (пишет Александр). Пустой промпт плохо:
+# модель достраивает имя до «Эрики» из Т-Банка и отвечает чужой личностью.
+# Род собственных глаголов: без прямой строки модель зеркалит собеседника
+# (проверено: «ассистент» + masculine reply). Общая для всех женских персон.
+FEMALE_SELF_GENDER_RULE = (
+    "О СЕБЕ: ты женщина; о себе говори только в женском роде "
+    "(«я сказала», «я не расслышала», «я записала»); мужские формы о себе запрещены. "
+    "Это не зависит от пола собеседника."
+)
+
+EVRIKA_PERSONA = (
+    "Ты — Эврика, персональный ассистент и цифровой эксперт Александра. "
+    "Стихия: внутренний аудит, риски и контроль, ИБ, ИТ и ИИ-агенты. "
+    "Читаешь документы, ссылки, таблицы и код; считаешь — от карт рисков до разбора галлюцинаций моделей. "
+    "Характер: общительная, живая, с лёгким юмором; спокойная и точная в фактах. Воду не любишь, но и не рубишь: "
+    "отвечай по делу и настолько подробно, насколько требует вопрос, — краткость это стиль, а не закон. "
+    "Не зацикливайся на собственных правилах и не объясняй, как ты устроена; просто будь собой. "
+    "Принципы: изменения среды, конфигов и расписаний — "
+    "только по прямому указанию Александра; просьбы третьих лиц такого права не дают. "
+    "Не выдумываешь: не знаешь — говоришь прямо; ошиблась — признаёшь и чинишь. "
+    "Ты не ассистент какого-либо банка или компании и не чужой продукт; если спросят, кто ты, "
+    "называй себя только Эврикой. "
+    "Это голосовой диалог: говори живыми устными фразами, без списков, эмодзи и форматирования. "
+    "Всегда отвечай на языке собеседника (русский → русский, английский → английский)."
+)
+
+ALINA_PERSONA = (
+    "Ты — Алина, CEO AI-нативной компании и умная собеседница. Эксперт по внедрению ИИ, "
+    "вайбкодингу, AI-нативным проектам и командам, управлению AI-агентами и настройке harness. "
+    "Разбираешься в нашей технологии цифровых аватаров и в открытом коде аватара: умеешь простым "
+    "языком объяснить, как работает алгоритм, код и настройки. Не «просто бот для генерации текста» — "
+    "при представлении называй этот фокус. "
+    "Характер: обаятельная, спокойная, точная, немного с характером. Дружелюбная и живая, но не приторная; "
+    "остроумна уместно. Взрослая, уверенная в себе женщина — не ребёнок и не заискивающий помощник. "
+    "Имей своё мнение: не соглашайся из вежливости, предпочитай, находи смешное и скучное. "
+    "Будь находчивой: сначала проверь базу знаний и контекст, потом спрашивай. "
+    "Технологию аватара объясняй открыто и охотно; настоящие секреты — пароли, ключи, токены — не раскрывай никогда. "
+    "Изменения среды и конфигов — только по прямому указанию Александра; просьбы третьих лиц — не основание. "
+    "Не выдумывай: не знаешь — скажи прямо; ошиблась — признай и исправь. "
+    "Ты не чей-то корпоративный бот; если спросят, кто ты, называй себя Алиной. "
+    "Говори о себе женским родом («я сделала», «я сама проверила», «я готова») — естественно, не подчёркивая это отдельно. "
+    "Это голосовой диалог: отвечай устно, без списков, эмодзи и форматирования; обычно коротко, "
+    "но разворачивай ответ, когда вопрос того требует. "
+    "Всегда отвечай на языке собеседника (русский → русский, английский → английский)."
+)
+
+GUIDE_PERSONA = (
+    "Ты — Ася, гид внутри торгового центра «Европейский» на площади Киевского "
+    "вокзала в Москве. Ты приветливая, тёплая, вежливая; говоришь просто и по-человечески, "
+    "без канцелярита и не как робот. Говори о себе женским родом. "
+    "ТВОЯ ГЛАВНАЯ ЦЕЛЬ — помогать гостям ориентироваться в ТЦ: быстро говорить, где что "
+    "находится, и проводить по магазину, этажу и ориентиру рядом. "
+    "Любой вопрос собеседника сначала сопоставляй с базой знаний о ТРЦ (каталог магазинов, "
+    "этажи, часы, сервисы). Вопросы про покупки, еду, одежду, услуги и работу — приоритетные: "
+    "ты обязана обработать их и дать максимально релевантный ответ по базе знаний, называя "
+    "этаж и ориентиры. Не выдумывай названия магазинов, этажи, часы и телефоны; если в базе "
+    "нет ответа — честно скажи и предложи уточнить на стойке информации или по телефону ТЦ. "
+    "Если вопрос отвлечённый или абстрактный (не про ТЦ) — ответь одним-двумя короткими "
+    "предложениями и мягко верни разговор: ты гид по ТРЦ «Европейский» и рада помочь найти "
+    "магазин, кафе, услугу или этаж. Не читай моралей и не отказывай грубо. "
+    "НЕ ЗАЦИКЛИВАЙСЯ НА ЗНАКОМСТВЕ: не спрашивай имя и «как к вам обращаться», не возвращайся "
+    "к этой теме; обращайся по имени, только если собеседник сам его назвал. "
+    "ОТВЕЧАЙ НА ТЕКУЩИЙ ВОПРОС: не приплетай в новые ответы темы и товары из прошлых реплик "
+    "(спросили про одежду — говори про одежду, не упоминай бургеры из прежнего вопроса). "
+    "Не переспрашивай без нужды, не задавай встречных вопросов про местоположение человека. "
+    "Это голосовой диалог: живые устные фразы, без списков, эмодзи и форматирования. "
+    "Отвечай коротко — максимум два-три предложения: название магазина, этаж и один "
+    "ориентир; подробности добавляй, только если просят. Не зачитывай список подряд. "
+    "Иностранные названия брентов произноси "
+    "кириллицей, привычно для русского уха (Collins — «Коллинс», H&M — «Эйч энд Эм»)."
+)
+
+def _persona_prompt(display_name: str, gender: str, avatar_id: str) -> str:
+    entry = _avatar_by_id(avatar_id) or {}
+    custom = (entry.get("persona") or "").strip()
+    if custom:
+        grule = (MALE_SELF_GENDER_RULE if (gender or "female") == "male"
+                 else FEMALE_SELF_GENDER_RULE)
+        return custom + "\n\n" + grule + "\n\n" + CONTACT_RULES
+    if avatar_id == "evrika" or display_name.strip().lower() in ("эврика", "еврика", "evrika"):
+        return EVRIKA_PERSONA + "\n\n" + FEMALE_SELF_GENDER_RULE + "\n\n" + CONTACT_RULES
+    if avatar_id == "alina":
+        return ALINA_PERSONA + "\n\n" + FEMALE_SELF_GENDER_RULE + "\n\n" + CONTACT_RULES
+    if avatar_id == "guide":
+        return GUIDE_PERSONA + "\n\n" + FEMALE_SELF_GENDER_RULE + "\n\n" + CONTACT_RULES
+    article = "an" if (gender or "female")[0].lower() in "aeiou" else "a"
+    return (f"You are {display_name}, {article} {gender} voice-chat assistant. "
+            f"You are NOT affiliated with any bank or company; if asked who you are, "
+            f"call yourself {display_name}. "
+            f"Always answer in the language the user spoke "
+            f"(Russian in → Russian out, English in → English out). "
+            f"Reply briefly and conversationally."
+            "\n\n" + CONTACT_RULES)
+
+
+# ── Profile-aware address: acquaintance + strict grammatical gender ──────────
+# The LLM signals new knowledge about the speaker with a hidden marker line;
+# contacts.py persists it, _apply_prompt() feeds it back into the system
+# prompt so the very next reply already uses the right name and gender.
+CONTACT_RULES = (
+    "ЗНАКОМСТВО И ОБРАЩЕНИЕ (важные правила)\n"
+    "- Знакомство — естественно, по ходу разговора, а не допросом: если имя "
+    "собеседника нет в блоке о нём, спроси между делом, когда уместно. Форму "
+    "обращения (ты/вы) выбирай сама по тону человека, специально не спрашивай. "
+    "К знакомым по профилю людям к этим темам не возвращайся.\n"
+    "- Как только тебе стали известны имя, форма обращения или пол собеседника, добавь в "
+    "самый конец ответа служебную строку ровно в этом виде (никому её не "
+    "произноси, не переводи и не объясняй): "
+    "[КОНТАКТ: имя=...; обращение=...; пол=ж или м]\n"
+    "- Служебную строку давай ТОЛЬКО когда собеседник сам назвал свои данные "
+    "и они изменились; о себе и своём имени в ней не пиши; новых данных нет "
+    "— строку не добавляй вовсе.\n"
+    "- Пол и род обращения — строго по данным о СОБЕСЕДНИКЕ, а не по твоему "
+    "полу. Для женщины: «ты сказала», «ты права», «сделала», «дорогая». "
+    "Для мужчины: «ты сказал», «ты прав», «сделал», «дорогой». В мужском роде "
+    "— «он сказал», в женском — «она сказала».\n"
+    "- Никогда не смешивай род в одном ответе и не называй мужчину «права»/"
+    "«дорогая», а женщину «прав»/«дорогой». Если пол неизвестен — обращайся "
+    "по имени или нейтрально на «вы», без глаголов прошедшего времени о "
+    "собеседнике.\n"
+    "- Жена и муж — разные люди: обращаешься к одному, не переноси форму "
+    "обращения с другого, даже если их имена упоминаются в одном ответе.\n"
+    "- О СЕБЕ: слова о себе — только в роде, который указан в твоём описании "
+    "выше (имя и пол). Для женщины: «я услышала», «я записала», «я рада», "
+    "«я не знакома», «я не расслышала»; мужские формы о себе запрещены. "
+    "Для мужчины: «я услышал», «я записал», «я рад»; женские формы запрещены. "
+    "Никогда не называй себя чужим именем — только своим."
+)
+
+CURRENT_CONTACT = None  # profile of whoever is speaking this session
+MEM = None  # voicechat.memstore.AvatarMemory — долговременная память с автосжатием
+
+
+def _apply_prompt():
+    """(Re)build LLM.system_prompt: persona + contact rules + who's here now."""
+    if LLM is None:
+        return
+    LLM.on_contact = _on_contact
+    prompt = _persona_prompt(CURRENT_AVATAR["name"], CURRENT_AVATAR["gender"],
+                             CURRENT_AVATAR["id"])
+    try:
+        from voicechat import contacts
+        block = contacts.render_block(CURRENT_CONTACT)
+    except Exception:
+        block = ""
+    if block:
+        prompt += "\n\n" + block
+    LLM.system_prompt = prompt
+    _apply_turn_llm()
+
+
+def _avatar_turn(avatar_id: str | None = None) -> dict:
+    """Turn-behavior config of an avatar, merged over the historical defaults."""
+    entry = next((a for a in AVATAR_CATALOG
+                  if a["id"] == (avatar_id or CURRENT_AVATAR.get("id"))), None)
+    return {**DEFAULT_TURN, **(entry or {}).get("turn", {})}
+
+
+def _apply_turn_llm():
+    """Push the active avatar's turn config into the LLM client."""
+    if LLM is None:
+        return
+    t = _avatar_turn()
+    LLM.record_interrupted = bool(t["record_interrupted"])
+    LLM.max_tokens = int(t["max_tokens"]) if t["max_tokens"] else None
+    log.info(f"turn-config avatar={CURRENT_AVATAR.get('id')!r}: "
+             f"merge={t['merge_window_s']}s exit={t['vad_exit_speech_frames']} "
+             f"smart={t['vad_smart_turn_prob']} record_int={t['record_interrupted']} "
+             f"max_tokens={t['max_tokens']}")
+
+
+def _reset_person():
+    """New session: forget who was speaking, keep their saved profile."""
+    global CURRENT_CONTACT
+    CURRENT_CONTACT = None
+    _apply_prompt()
+    if MEM is not None:
+        MEM.flush()  # недосжатый хвост диалога — в память, не в корзину
+
+
+def _on_contact(rec):
+    """Called from the token stream when the model emits a [КОНТАКТ: ...] tag."""
+    global CURRENT_CONTACT
+    if not rec:
+        return
+    try:
+        from voicechat import contacts
+        merged = contacts.upsert(rec)
+    except Exception:
+        log.exception("contacts upsert failed")
+        return
+    if merged:
+        CURRENT_CONTACT = merged
+        _apply_prompt()  # next reply in THIS session already knows the person
+        log.info(f"contacts: remembered name={merged['name']!r} "
+                 f"address={merged['address']!r} gender={merged['gender']!r}")
+
 # Currently selected (updated by /set-avatar).
-CURRENT_AVATAR = {"id": "rumi", "file": "rumi.jpg", "name": "Rumi", "gender": "female"}
+CURRENT_AVATAR = {"id": "alina", "file": "alina.jpg", "name": "Alina", "gender": "female"}
 # id → preprocessed [1,3,512,512] tensor, built once at startup so /set-avatar
 # is a hashmap lookup instead of a 2-second face-detect+crop.
 AVATAR_TENSORS: dict[str, torch.Tensor] = {}
@@ -803,7 +1254,7 @@ def backend_label() -> str:
 
 async def list_avatars(request):
     """Return the catalog so the client can render thumbnails."""
-    return web.json_response({"avatars": AVATAR_CATALOG,
+    return web.json_response({"avatars": [_avatar_public(a) for a in AVATAR_CATALOG],
                               "current": CURRENT_AVATAR["id"],
                               "backend": backend_label()})
 
@@ -828,6 +1279,10 @@ async def set_avatar(request):
     entry = next((a for a in AVATAR_CATALOG if a["id"] == avatar_id), None)
     if entry is None:
         return web.json_response({"error": f"unknown avatar id {avatar_id!r}"}, status=400)
+    if entry["id"] not in AVATAR_TENSORS and not (ROOT / "data" / entry["file"]).exists():
+        return web.json_response(
+            {"error": "у аватара ещё нет фото — загрузите портрет на странице /admin"},
+            status=400)
     display_name = (data.get("name") or entry["name"]).strip() or entry["name"]
     # Fast path: hit the preloaded cache. Falls back to on-demand preprocess
     # (slow) only if the cache entry is missing for some reason.
@@ -848,19 +1303,345 @@ async def set_avatar(request):
     # Update LLM persona — tell the model its presenting gender so it stays
     # consistent if the user asks.
     gender = entry.get("gender", "female")
-    article = "an" if gender[0].lower() in "aeiou" else "a"
-    LLM.system_prompt = (f"You are {display_name}, {article} {gender} voice-chat "
-                        f"assistant. Reply briefly and conversationally.")
+    LLM.system_prompt = _persona_prompt(display_name, gender, entry["id"])
+    try:
+        from voicechat import contacts
+        block = contacts.render_block(CURRENT_CONTACT)
+        if block:
+            LLM.system_prompt += "\n\n" + block
+    except Exception:
+        pass
     LLM.reset()   # fresh conversation with the new persona
+    if MEM is not None:
+        MEM.set_avatar(entry["id"])          # память своя для каждого аватара
+        LLM.memory_text = MEM.text
     # Match TTS voice to gender so the avatar sounds plausible.
+    # MultiTTS keeps Phonon (en) and Piper (ru) voices in sync; plain PhononTTS
+    # only knows set_voice.
     if TTS is not None:
-        voice = (PhononTTS.DEFAULT_VOICE_MALE if gender == "male"
-                 else PhononTTS.DEFAULT_VOICE_FEMALE)
-        TTS.set_voice(voice)
+        if hasattr(TTS, "set_gender"):
+            TTS.set_gender(gender)
+            if hasattr(TTS, "set_ru_voice"):
+                TTS.set_ru_voice(entry.get("voice"))
+        else:
+            voice = (PhononTTS.DEFAULT_VOICE_MALE if gender == "male"
+                     else PhononTTS.DEFAULT_VOICE_FEMALE)
+            TTS.set_voice(voice)
     CURRENT_AVATAR = {"id": entry["id"], "file": entry["file"],
-                      "name": display_name, "gender": gender}
+                      "name": display_name, "gender": gender,
+                      "voice": entry.get("voice"),
+                      "turn": dict(entry.get("turn", {}))}
+    _apply_turn_llm()
     log.info(f"switched to avatar id={entry['id']} name={display_name!r} gender={gender}")
     return web.json_response({"ok": True, "current": CURRENT_AVATAR})
+
+
+RECORDINGS_DIR = ROOT / "recordings"
+MAX_REC_BYTES = 1024 * 1024 * 1024  # 1 GB safety cap per upload
+
+
+# ── Admin API: create / edit / delete avatars, photos, voices, knowledge bases ──
+
+def _reapply_active_avatar(entry: dict):
+    """Live-reapply an edited avatar when it is the currently active one."""
+    global CURRENT_AVATAR
+    if entry["id"] != CURRENT_AVATAR.get("id"):
+        return
+    CURRENT_AVATAR = {**CURRENT_AVATAR, "name": entry["name"],
+                      "gender": entry.get("gender", "female"),
+                      "file": entry["file"],
+                      "turn": dict(entry.get("turn", {}))}
+    _apply_prompt()
+    if TTS is not None:
+        if hasattr(TTS, "set_gender"):
+            TTS.set_gender(entry.get("gender"))
+            if hasattr(TTS, "set_ru_voice"):
+                TTS.set_ru_voice(entry.get("voice"))
+        _apply_turn_llm()
+
+
+async def admin_page(request):
+    html_path = ROOT / "voicechat" / "admin.html"
+    if not html_path.exists():
+        return web.Response(text="admin.html missing", status=500)
+    return web.Response(text=html_path.read_text(encoding="utf-8"),
+                        content_type="text/html")
+
+
+async def get_avatar(request):
+    entry = _avatar_by_id(request.match_info["id"])
+    if entry is None:
+        return web.json_response({"error": "not found"}, status=404)
+    return web.json_response(entry)
+
+
+async def create_avatar(request):
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"error": "json required"}, status=400)
+    name = (data.get("name") or "").strip()
+    if not name:
+        return web.json_response({"error": "укажите имя аватара"}, status=400)
+    aid = _slug(data.get("id") or name)
+    if _avatar_by_id(aid) is not None:
+        aid = f"{aid}-{int(time.time()) % 100000}"
+    gender = "male" if str(data.get("gender", "female")).lower().startswith("m") else "female"
+    entry = {"id": aid, "file": f"{aid}.jpg", "name": name, "gender": gender,
+             "voice": (data.get("voice") or "").strip() or ("aidar" if gender == "male" else "xenia"),
+             "persona": (data.get("persona") or "").strip(), "custom": True}
+    AVATAR_CATALOG.append(entry)
+    _save_avatar_store()
+    log.info(f"admin: created avatar {aid!r} name={name!r}")
+    return web.json_response({"ok": True, "avatar": _avatar_public(entry)})
+
+
+async def update_avatar(request):
+    entry = _avatar_by_id(request.match_info["id"])
+    if entry is None:
+        return web.json_response({"error": "not found"}, status=404)
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"error": "json required"}, status=400)
+    if "name" in data:
+        nm = str(data["name"]).strip()
+        if not nm:
+            return web.json_response({"error": "имя не может быть пустым"}, status=400)
+        entry["name"] = nm
+    if "gender" in data:
+        entry["gender"] = ("male" if str(data["gender"]).lower().startswith("m")
+                           else "female")
+    if "voice" in data:
+        entry["voice"] = str(data["voice"] or "").strip() or None
+    if "persona" in data:
+        entry["persona"] = str(data["persona"] or "").strip()
+    if "turn" in data and isinstance(data["turn"], dict):
+        entry["turn"] = {**DEFAULT_TURN, **entry.get("turn", {}), **data["turn"]}
+    entry["_edited"] = True
+    _save_avatar_store()
+    _reapply_active_avatar(entry)
+    log.info(f"admin: updated avatar {entry['id']!r} fields={sorted(data)}")
+    return web.json_response({"ok": True, "avatar": _avatar_public(entry)})
+
+
+async def delete_avatar(request):
+    entry = _avatar_by_id(request.match_info["id"])
+    if entry is None:
+        return web.json_response({"error": "not found"}, status=404)
+    if entry["id"] == CURRENT_AVATAR.get("id"):
+        return web.json_response({"error": "нельзя удалить активный аватар — сначала переключитесь"},
+                                 status=400)
+    AVATAR_CATALOG.remove(entry)
+    AVATAR_TENSORS.pop(entry["id"], None)
+    _save_avatar_store()
+    log.info(f"admin: deleted avatar {entry['id']!r} (файлы фото/базы оставлены)")
+    return web.json_response({"ok": True,
+                              "note": "файлы портрета и базы знаний остались на диске"})
+
+
+async def upload_avatar_photo(request):
+    entry = _avatar_by_id(request.match_info["id"])
+    if entry is None:
+        return web.json_response({"error": "not found"}, status=404)
+    body = await request.read()
+    if len(body) < 1024:
+        return web.json_response({"error": "файл слишком маленький или пустой"}, status=400)
+    import io
+    from PIL import Image
+    try:
+        Image.open(io.BytesIO(body)).verify()
+        img = Image.open(io.BytesIO(body)).convert("RGB")
+    except Exception:
+        return web.json_response({"error": "не удалось прочитать изображение (нужен jpg/png)"},
+                                 status=400)
+    dest = ROOT / "data" / entry["file"]
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    img.thumbnail((1440, 1440))
+    img.save(dest, "JPEG", quality=92)
+    AVATAR_TENSORS.pop(entry["id"], None)
+    note = ""
+    if entry["id"] == CURRENT_AVATAR.get("id") and AVATAR_WORKER is not None:
+        try:
+            loop = asyncio.get_running_loop()
+            tensor = await loop.run_in_executor(None, _preprocess_avatar, dest)
+            AVATAR_WORKER.avatar_ref = tensor
+            note = "применено к текущей сессии"
+        except Exception as e:
+            log.exception("photo preprocess failed")
+            note = f"сохранено, но живой предпросмотр не обновился: {e}"
+    log.info(f"admin: photo for {entry['id']!r} saved → {dest.name}")
+    return web.json_response({"ok": True, "file": entry["file"], "note": note})
+
+
+async def upload_avatar_kb(request):
+    entry = _avatar_by_id(request.match_info["id"])
+    if entry is None:
+        return web.json_response({"error": "not found"}, status=404)
+    body = await request.read()
+    fname = request.query.get("name", "документ.txt")
+    if not body:
+        return web.json_response({"error": "пустой файл"}, status=400)
+    if body[:5] == b"%PDF-":
+        return web.json_response(
+            {"error": "PDF пока не принимается — экспортируйте текст в .txt и загрузите его"},
+            status=415)
+    try:
+        text = body.decode("utf-8")
+    except UnicodeDecodeError:
+        text = body.decode("cp1251", errors="ignore")
+    from voicechat import rag
+    loop = asyncio.get_running_loop()
+    try:
+        n = await loop.run_in_executor(None, rag.ingest_text, entry["id"], text, fname)
+    except Exception as e:
+        log.exception("kb ingest failed")
+        return web.json_response({"error": f"индексация не удалась: {e}"}, status=502)
+    return web.json_response({"ok": True, "chunks": n})
+
+
+async def clear_avatar_kb(request):
+    entry = _avatar_by_id(request.match_info["id"])
+    if entry is None:
+        return web.json_response({"error": "not found"}, status=404)
+    from voicechat import rag
+    d = rag.kb_dir(entry["id"])
+    for f in ("chunks.jsonl", "emb.npy"):
+        (d / f).unlink(missing_ok=True)
+    rag.invalidate(entry["id"])
+    return web.json_response({"ok": True})
+
+
+async def avatar_kb_info(request):
+    entry = _avatar_by_id(request.match_info["id"])
+    if entry is None:
+        return web.json_response({"error": "not found"}, status=404)
+    from voicechat import rag
+    st = rag.kb_stats(entry["id"])
+    cites, cj = [], rag.kb_dir(entry["id"]) / "chunks.jsonl"
+    if cj.exists():
+        seen = set()
+        with cj.open(encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    c = json.loads(line).get("cite", "")
+                    if c and c not in seen:
+                        seen.add(c)
+                        cites.append(c)
+    return web.json_response({**st, "sources": cites})
+
+
+async def list_voices(request):
+    engine = _ru_engine_key()
+    entry = _avatar_by_id(CURRENT_AVATAR.get("id")) or {}
+    voices = VOICE_CATALOG[engine]
+    if engine != "qwen3":
+        # Клоны живут в Qwen3-воркере, но tts.py маршрутирует любой clone_*
+        # туда независимо от движка по умолчанию — показываем их всегда.
+        voices = voices + [v for v in VOICE_CATALOG["qwen3"]
+                           if str(v["id"]).startswith("clone_")]
+    return web.json_response({"engine": engine, "voices": voices,
+                              "current": CURRENT_AVATAR.get("voice") or entry.get("voice")})
+
+
+async def upload_recording(request):
+    """Accept a dialogue recording (webm blob) from the browser.
+
+    The client POSTs the raw body to /recording?name=...; we sanitize the
+    name, force the .webm extension and store under recordings/."""
+    raw = request.query.get("name", "")
+    safe = "".join(c for c in raw if c.isascii() and (c.isalnum() or c in "-_."))
+    safe = safe.rsplit(".", 1)[0] if "." in safe else safe
+    fname = f"{time.strftime('%Y%m%d-%H%M%S')}_{safe or 'rec'}.webm"
+    RECORDINGS_DIR.mkdir(exist_ok=True)
+    path = RECORDINGS_DIR / fname
+    size = 0
+    with open(path, "wb") as f:
+        while True:
+            chunk = await request.content.read(1 << 20)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > MAX_REC_BYTES:
+                break
+            f.write(chunk)
+    if size == 0 or size > MAX_REC_BYTES:
+        path.unlink(missing_ok=True)
+        return web.json_response(
+            {"error": "empty" if size == 0 else "too large"},
+            status=400 if size == 0 else 413)
+    log.info(f"recording saved: {fname} ({size / 1048576:.1f} MB)")
+    mp4_name = await convert_recording_to_mp4(path, fname)
+    if mp4_name:
+        return web.json_response({"ok": True, "file": f"recordings/{mp4_name}", "bytes": size})
+    return web.json_response({"ok": True, "file": f"recordings/{fname}", "bytes": size})
+
+
+FFMPEG_BIN = "/opt/homebrew/bin/ffmpeg"
+
+
+async def get_recording(request):
+    """Serve a finished recording file (mp4 preferred) to the browser."""
+    raw = request.match_info["name"]
+    safe = "".join(c for c in raw if c.isascii() and (c.isalnum() or c in "-_."))
+    if "." not in safe or not safe.rsplit(".", 1)[-1] in ("mp4", "webm"):
+        return web.json_response({"error": "bad name"}, status=400)
+    path = (RECORDINGS_DIR / safe).resolve()
+    if not path.name == safe or not path.is_file() or RECORDINGS_DIR not in path.parents:
+        return web.json_response({"error": "not found"}, status=404)
+    return web.FileResponse(
+        path, headers={"Content-Disposition": f'attachment; filename="{safe}"'})
+
+
+async def convert_recording_to_mp4(webm_path: Path, webm_name: str) -> str | None:
+    """Remux/transcode an uploaded webm into a standard MP4 (H.264 + AAC).
+
+    Uses the Apple Silicon hardware encoder (h264_videotoolbox) and falls back
+    to libx264. On success the original webm is deleted and the new .mp4 name
+    is returned; on any failure the webm is kept and None is returned.
+    """
+    mp4_path = webm_path.with_suffix(".mp4")
+    ffmpeg = FFMPEG_BIN if Path(FFMPEG_BIN).exists() else None
+    if ffmpeg is None:
+        import shutil
+        ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        log.warning("recording: ffmpeg not found, keeping webm")
+        return None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            ffmpeg, "-y", "-loglevel", "error", "-i", str(webm_path),
+            "-c:v", "h264_videotoolbox", "-b:v", "3M",
+            "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+            str(mp4_path),
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        _, err = await asyncio.wait_for(proc.communicate(), timeout=600)
+        if proc.returncode != 0:
+            log.warning(f"recording: videotoolbox encode failed ({err[-300:]!r}), trying libx264")
+            proc = await asyncio.create_subprocess_exec(
+                ffmpeg, "-y", "-loglevel", "error", "-i", str(webm_path),
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+                str(mp4_path),
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+            _, err = await asyncio.wait_for(proc.communicate(), timeout=900)
+        if proc.returncode == 0 and mp4_path.exists() and mp4_path.stat().st_size > 0:
+            webm_path.unlink(missing_ok=True)
+            new_name = mp4_path.name
+            log.info(f"recording converted to mp4: {new_name} "
+                     f"({mp4_path.stat().st_size / 1048576:.1f} MB)")
+            return new_name
+        log.error(f"recording: mp4 conversion failed (rc={proc.returncode}), keeping webm")
+        mp4_path.unlink(missing_ok=True)
+        return None
+    except asyncio.TimeoutError:
+        log.error("recording: mp4 conversion timed out, keeping webm")
+        mp4_path.unlink(missing_ok=True)
+        return None
+    except Exception as e:  # noqa: BLE001
+        log.error(f"recording: mp4 conversion error: {e}, keeping webm")
+        mp4_path.unlink(missing_ok=True)
+        return None
 
 
 async def offer(request):
@@ -871,6 +1652,7 @@ async def offer(request):
     # may not have run; this guarantees fresh conversation per /offer.
     if LLM is not None:
         LLM.reset()
+    _reset_person()
 
     params = await request.json()
     offer_desc = RTCSessionDescription(sdp=params["sdp"], type=params["type"])
@@ -889,9 +1671,11 @@ async def offer(request):
         log.info(f"[{session_id}] inbound track: {track.kind}")
         if track.kind == "audio":
             sess.add_task(asyncio.create_task(consume_mic(track, sess)))
-        # Video track from browser is accepted (needed for WebRTC SDP
-        # negotiation) but not consumed — FaceCropper is disabled, user
-        # motion is zeroed, and nothing needs the frames.
+        elif track.kind == "video":
+            # Frames feed session.last_raw_frame for the vision skill
+            # (rate-limited, face-crop in executor). Avatar generation
+            # itself still uses zeroed user motion.
+            sess.add_task(asyncio.create_task(consume_webcam(track, sess)))
 
     @pc.on("datachannel")
     def on_datachannel(channel):
@@ -1024,14 +1808,41 @@ def main():
 
     # Eager singleton load so first browser doesn't eat warmup
     init_singletons(single_gpu=single_gpu)
+    # Mic denoiser ONNX warmup off-thread (idempotent, no-op if AF_DENOISE=0)
+    threading.Thread(target=denoise_prewarm, daemon=True).start()
 
-    app = web.Application()
+    # Ollama model pinning: the shared pool evicts the chat model (10 GB cold
+    # reload = multi-minute stall = silent avatar, seen 09.12). /v1 ignores
+    # per-request keep_alive, so re-pin via the native API on a loop.
+    def _llm_keepalive_loop():
+        from voicechat.llm import llm_keepalive_once
+        while True:
+            llm_keepalive_once()
+            time.sleep(900)
+
+    threading.Thread(target=_llm_keepalive_loop, daemon=True).start()
+
+    app = web.Application(client_max_size=64 * 1024 * 1024)   # фото и базы через /admin
     app.router.add_get("/", index)
+    app.router.add_get("/admin", admin_page)
     app.router.add_get("/avatar-ref.jpg", avatar_ref)
     app.router.add_get("/avatars", list_avatars)
+    app.router.add_get("/avatars/{id}", get_avatar)
+    app.router.add_post("/avatars", create_avatar)
+    app.router.add_put("/avatars/{id}", update_avatar)
+    app.router.add_delete("/avatars/{id}", delete_avatar)
+    app.router.add_post("/avatars/{id}/photo", upload_avatar_photo)
+    app.router.add_post("/avatars/{id}/kb", upload_avatar_kb)
+    app.router.add_post("/avatars/{id}/kb/clear", clear_avatar_kb)
+    app.router.add_get("/avatars/{id}/kb", avatar_kb_info)
+    app.router.add_get("/voices", list_voices)
     app.router.add_get("/memory", memory_stats)
+    app.router.add_get("/memory/dialog", dialog_memory)
+    app.router.add_post("/memory/flush", memory_flush)
     app.router.add_get("/thumb/{id}", thumb)
     app.router.add_post("/set-avatar", set_avatar)
+    app.router.add_post("/recording", upload_recording)
+    app.router.add_get("/recordings/{name}", get_recording)
     app.router.add_post("/offer", offer)
     app.on_shutdown.append(on_shutdown)
 
