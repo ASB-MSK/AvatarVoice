@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Аватары — управление</title>
+<style>
+  :root{--bg:#0d1117;--card:#161b22;--card2:#1c2330;--tx:#e6edf3;--dim:#8b949e;--ac:#58a6ff;--ok:#3fb950;--warn:#d29922;--err:#f85149;--bd:#30363d}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.5 -apple-system,'Segoe UI',Roboto,sans-serif}
+  header{display:flex;align-items:center;gap:14px;padding:18px 24px;border-bottom:1px solid var(--bd)}
+  header h1{font-size:19px;margin:0;font-weight:650}
+  header .meta{color:var(--dim);font-size:13px}
+  header a{color:var(--ac);text-decoration:none;font-size:13px;margin-left:auto}
+  .wrap{display:grid;grid-template-columns:340px 1fr;gap:18px;padding:18px 24px;max-width:1280px;margin:0 auto}
+  @media(max-width:900px){.wrap{grid-template-columns:1fr}}
+  .card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:16px}
+  .card h2{margin:0 0 12px;font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--dim);font-weight:600}
+  .avlist{display:flex;flex-direction:column;gap:8px}
+  .av{display:flex;gap:10px;align-items:center;padding:8px;border-radius:10px;border:1px solid transparent;cursor:pointer}
+  .av:hover{background:var(--card2)}
+  .av.sel{border-color:var(--ac);background:var(--card2)}
+  .av img{width:44px;height:44px;border-radius:50%;object-fit:cover;background:#000;flex:none}
+  .av .nm{font-weight:600}
+  .av .sub{font-size:12px;color:var(--dim)}
+  .badge{display:inline-block;font-size:10px;padding:1px 7px;border-radius:20px;border:1px solid var(--bd);color:var(--dim);margin-left:6px;vertical-align:1px}
+  .badge.act{color:var(--ok);border-color:var(--ok)}
+  .badge.no{color:var(--warn);border-color:var(--warn)}
+  label{display:block;font-size:12px;color:var(--dim);margin:12px 0 4px}
+  input[type=text],select,textarea{width:100%;background:var(--card2);border:1px solid var(--bd);color:var(--tx);border-radius:8px;padding:8px 10px;font:inherit}
+  textarea{min-height:150px;resize:vertical}
+  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+  .row>div{flex:1;min-width:140px}
+  button{background:var(--ac);border:0;color:#04121f;font-weight:600;border-radius:8px;padding:9px 16px;cursor:pointer;font:inherit}
+  button.sec{background:var(--card2);color:var(--tx);border:1px solid var(--bd)}
+  button.danger{background:transparent;color:var(--err);border:1px solid var(--err)}
+  button:disabled{opacity:.4;cursor:default}
+  .hint{font-size:12px;color:var(--dim);margin-top:6px}
+  #status{margin-left:12px;font-size:13px}
+  .kblist{font-size:13px;color:var(--dim);margin-top:8px;max-height:120px;overflow:auto}
+  .kblist li{margin:2px 0}
+  .fileline{display:flex;gap:8px;align-items:center;margin-top:6px}
+  input[type=file]{color:var(--dim);font-size:13px;flex:1}
+  hr{border:0;border-top:1px solid var(--bd);margin:18px 0}
+</style>
+</head>
+<body>
+<header>
+  <h1>🎭 Аватары</h1>
+  <span class="meta" id="meta">загрузка…</span>
+  <a href="/">← открыть киоск</a>
+</header>
+<div class="wrap">
+  <div class="card">
+    <h2>Каталог</h2>
+    <div class="avlist" id="list"></div>
+    <hr>
+    <h2>Новый аватар</h2>
+    <label>Имя</label><input type="text" id="n_name" placeholder="Например, Майя">
+    <div class="row" style="margin-top:10px">
+      <div><label>Пол</label><select id="n_gender"><option value="female">женский</option><option value="male">мужской</option></select></div>
+      <div><label>Голос</label><select id="n_voice"></select></div>
+    </div>
+    <p class="hint">Создайте — потом загрузите фото, характер и базу знаний.</p>
+    <button onclick="createAvatar()">Создать</button>
+  </div>
+
+  <div>
+    <div class="card">
+      <h2>Мозг (LLM)</h2>
+      <div class="row" id="provbtns"></div>
+      <div class="hint" id="provhint">—</div>
+      <div class="hint">Переключение горячее: новый профиль проверяется пробным запросом, при осечке автоматический откат. При недоступности облака ответ дописывает локальная модель.</div>
+    </div>
+    <div class="card" id="editor" style="display:none">
+      <h2>Настройки: <span id="e_id" style="color:var(--tx)"></span></h2>
+      <div class="row">
+        <div><label>Имя</label><input type="text" id="e_name"></div>
+        <div><label>Пол</label><select id="e_gender"><option value="female">женский</option><option value="male">мужской</option></select></div>
+        <div><label>Голос (русский)</label><select id="e_voice"></select></div>
+      </div>
+      <label>Системная инструкция и характер</label>
+      <textarea id="e_persona" placeholder="Оставьте пустым, чтобы использовать встроенную персону. Если заполните — аватар будет говорить строго по этому тексту (к нему автоматически добавятся правила рода и знакомства)."></textarea>
+      <div class="hint">Совет: опишите кто аватар, стиль речи, границы тем — как в примерах Аси и Эврики. Для голосового диалога: «отвечай устно, коротко, без списков и эмодзи».</div>
+      <div class="row" style="margin-top:12px">
+        <div><label>Фото (портрет, jpg/png)</label>
+          <div class="fileline"><input type="file" id="e_photo" accept="image/*"><button class="sec" onclick="uploadPhoto()">Загрузить</button></div></div>
+      </div>
+      <hr>
+      <h2>База знаний</h2>
+      <div class="fileline"><input type="file" id="e_kbfile" accept=".txt,.md,text/plain"><button class="sec" onclick="uploadKbFile()">Загрузить файл</button></div>
+      <label>…или вставьте текст</label>
+      <textarea id="e_kbtext" style="min-height:90px" placeholder="Магазины ТЦ, регламенты, FAQ — anything текстом. Документ разбивается на куски и индексируется эмбеддингами bge-m3."></textarea>
+      <div class="row" style="margin-top:8px"><button class="sec" onclick="uploadKbText()">Добавить текст в базу</button>
+        <button class="danger" onclick="clearKb()">Очистить базу</button></div>
+      <ul class="kblist" id="e_kbsrc"></ul>
+      <hr>
+      <div class="row">
+        <button onclick="saveAvatar()">💾 Сохранить</button>
+        <button class="sec" onclick="activate()">▶ Сделать активным</button>
+        <button class="danger" onclick="deleteAvatar()">Удалить</button>
+        <span id="status"></span>
+      </div>
+    </div>
+    <div class="card" id="empty" style="display:none"><p class="hint">Выберите аватар слева или создайте новый.</p></div>
+  </div>
+</div>
+<script>
+let AVATARS=[], VOICES=[], cur=null;
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+function st(msg,cls){const e=$('status');e.textContent=msg;e.style.color=cls||'var(--dim)';}
+async function j(url,opts){const r=await fetch(url,opts);const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||('HTTP '+r.status));return d;}
+function voiceSelect(sel,val){sel.innerHTML='<option value="">(по умолчанию для пола)</option>'+VOICES.map(v=>`<option value="${v.id}" ${v.id===val?'selected':''}>${esc(v.label)} · ${v.gender==='male'?'м':'ж'}</option>`).join('');}
+async function loadProv(){
+  let d;try{d=await j('/provider');}catch(e){$('provbtns').innerHTML='';$('provhint').textContent='провайдер: нет данных ('+e.message+')';return;}
+  const act=d.active||'',box=$('provbtns');box.innerHTML='';
+  for(const p of (d.providers||[])){
+    const b=document.createElement('button');b.className=p.id===act?'pri':'sec';
+    b.textContent=p.label+(p.id===act?' ✓':'');b.title=p.base_url+' · '+p.model;
+    b.onclick=()=>setProv(p.id);box.appendChild(b);
+  }
+  const s=d.stats||{},al=(d.providers||[]).find(p=>p.id===act)||{label:'режим env (из перезапуска)'};
+  $('provhint').textContent='активен: '+al.label+' · успешных ответов: '+s.ok+' · осечек: '+s.fails+
+    ' · переключений: '+s.switches+' · последняя задержка: '+(s.last_ok_ms?Math.round(s.last_ok_ms)+' мс':'—')+
+    (s.last&&s.last!=='—'?' · '+s.last:'');
+}
+async function setProv(id){st('переключаю мозг…');
+  try{await j('/provider',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({provider:id})});
+    st('мозг переключён','var(--ok)');}
+  catch(e){st('переключение не удалось (откат выполнен): '+e.message,'var(--err)');}
+  loadProv();}
+async function load(){
+  const d=await j('/avatars');AVATARS=d.avatars;
+  $('meta').textContent=d.backend+' · активен: '+(d.current||'?');
+  let v;try{v=await j('/voices');VOICES=v.voices;}catch(e){VOICES=[];}
+  voiceSelect($('n_voice'),'');
+  const list=$('list');list.innerHTML='';
+  for(const a of AVATARS){
+    const div=document.createElement('div');div.className='av'+(cur&&cur.id===a.id?' sel':'');
+    div.onclick=()=>select(a.id);
+    div.innerHTML=`<img src="/thumb/${a.id}?v=${Date.now()}" onerror="this.style.opacity=.2">
+      <div><div class="nm">${esc(a.name)}${a.active?'<span class="badge act">активен</span>':''}${a.custom?'<span class="badge">создан</span>':''}</div>
+      <div class="sub">${a.gender==='male'?'м':'ж'} · ${esc(a.voice||'голос по умолчанию')} · база: ${a.kb_chunks} чанков
+      ${a.photo?'':'<span class="badge no">нет фото</span>'}</div></div>`;
+    list.appendChild(div);
+  }
+  loadProv();
+  if(cur)select(cur.id);
+}
+async function select(id){
+  cur=AVATARS.find(a=>a.id===id)||null;if(!cur)return;
+  $('list').querySelectorAll('.av').forEach((el,i)=>el.classList.toggle('sel',AVATARS[i].id===id));
+  $('empty').style.display='none';$('editor').style.display='';
+  let full={};try{full=await j('/avatars/'+cur.id);}catch(e){}
+  $('e_id').textContent=cur.id;
+  $('e_name').value=full.name||cur.name;
+  $('e_gender').value=full.gender||'female';
+  voiceSelect($('e_voice'),full.voice||'');
+  $('e_persona').value=full.persona||'';
+  $('status').textContent='';
+  loadKb();
+}
+async function loadKb(){
+  try{const d=await j('/avatars/'+cur.id+'/kb');
+    $('e_kbsrc').innerHTML=(d.sources||[]).map(s=>`<li>📄 ${esc(s)}</li>`).join('')||'<li>база пуста</li>';}catch(e){$('e_kbsrc').innerHTML='';}
+}
+async function saveAvatar(){
+  try{
+    if($('e_photo').files[0]){                      // выбранный файл грузим вместе с «Сохранить»
+      const f=$('e_photo').files[0];
+      st('загрузка фото…');
+      try{await j(`/avatars/${cur.id}/photo?name=${encodeURIComponent(f.name)}`,{method:'POST',body:f});}
+      catch(e){st('фото не загрузилось: '+e.message,'var(--warn)');}
+      $('e_photo').value='';
+    }
+    await j('/avatars/'+cur.id,{method:'PUT',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({name:$('e_name').value,gender:$('e_gender').value,
+      voice:$('e_voice').value,persona:$('e_persona').value})});
+    st('сохранено ✓','var(--ok)');load();}catch(e){st('ошибка: '+e.message,'var(--err)');}
+}
+async function uploadPhoto(){
+  const f=$('e_photo').files[0];if(!f){st('выберите файл фото','var(--warn)');return;}
+  st('загрузка фото…');
+  try{const d=await j(`/avatars/${cur.id}/photo?name=${encodeURIComponent(f.name)}`,{method:'POST',body:f});
+    st('фото обновлено '+(d.note||''),'var(--ok)');load();}catch(e){st('ошибка: '+e.message,'var(--err)');}
+}
+async function uploadKbFile(){
+  const f=$('e_kbfile').files[0];if(!f){st('выберите файл базы','var(--warn)');return;}
+  st('индексация… (эмбеддинги bge-m3)');
+  try{const d=await j(`/avatars/${cur.id}/kb?name=${encodeURIComponent(f.name)}`,{method:'POST',body:f});
+    st(`добавлено ${d.chunks} фрагментов ✓`,'var(--ok)');loadKb();load();}catch(e){st('ошибка: '+e.message,'var(--err)');}
+}
+async function uploadKbText(){
+  const t=$('e_kbtext').value.trim();if(!t){st('вставьте текст','var(--warn)');return;}
+  st('индексация…');
+  try{const d=await j(`/avatars/${cur.id}/kb?name=${encodeURIComponent('вручную.txt')}`,{method:'POST',body:t});
+    st(`добавлено ${d.chunks} фрагментов ✓`,'var(--ok)');$('e_kbtext').value='';loadKb();load();}catch(e){st('ошибка: '+e.message,'var(--err)');}
+}
+async function clearKb(){
+  if(!confirm('Очистить всю базу знаний аватара?'))return;
+  try{await j(`/avatars/${cur.id}/kb/clear`,{method:'POST'});st('база очищена','var(--ok)');loadKb();load();}catch(e){st('ошибка: '+e.message,'var(--err)');}
+}
+async function activate(){
+  st('переключение…');
+  try{await j('/set-avatar',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:cur.id})});
+    st('аватар активен ✓','var(--ok)');load();}catch(e){st('ошибка: '+e.message,'var(--err)');}
+}
+async function deleteAvatar(){
+  if(!confirm(`Удалить аватара «${$('e_name').value}»? Файлы останутся на диске.`))return;
+  try{await j('/avatars/'+cur.id,{method:'DELETE'});cur=null;$('editor').style.display='none';$('empty').style.display='';load();}catch(e){st('ошибка: '+e.message,'var(--err)');}
+}
+async function createAvatar(){
+  const name=$('n_name').value.trim();if(!name){st('укажите имя','var(--warn)');return;}
+  try{const d=await j('/avatars',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({name,gender:$('n_gender').value,voice:$('n_voice').value})});
+    $('n_name').value='';await load();select(d.avatar.id);st('аватар создан — загрузите фото и характер ✓','var(--ok)');}catch(e){st('ошибка: '+e.message,'var(--err)');}
+}
+load().catch(e=>{$('meta').textContent='сервер недоступен: '+e.message;});
+</script>
+</body>
+</html>

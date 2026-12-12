@@ -1166,6 +1166,35 @@ def _apply_prompt():
     _apply_turn_llm()
 
 
+async def provider_info(request):
+    """Состояние LLM-провайдера для вебморды (без ключей)."""
+    if LLM is None:
+        return web.json_response({"error": "сервер ещё не готов"}, status=503)
+    from voicechat.llm import provider_status
+    return web.json_response(provider_status(LLM))
+
+
+async def provider_switch(request):
+    """Горячее переключение мозга аватара между профилями реестра.
+    switch_provider сам делает warmup-проверку и откат при осечке."""
+    if LLM is None:
+        return web.json_response({"error": "сервер ещё не готов"}, status=503)
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    pid = str(data.get("provider") or "").strip()
+    from voicechat.llm import switch_provider
+    try:
+        st = switch_provider(LLM, pid)
+    except KeyError:
+        return web.json_response({"error": f"профиль {pid!r} нет в реестре"}, status=400)
+    except Exception as e:
+        return web.json_response({"error": str(e)[:300]}, status=502)
+    _apply_turn_llm()
+    return web.json_response(st)
+
+
 def _avatar_turn(avatar_id: str | None = None) -> dict:
     """Turn-behavior config of an avatar, merged over the historical defaults."""
     entry = next((a for a in AVATAR_CATALOG
@@ -1836,6 +1865,8 @@ def main():
     app.router.add_post("/avatars/{id}/kb/clear", clear_avatar_kb)
     app.router.add_get("/avatars/{id}/kb", avatar_kb_info)
     app.router.add_get("/voices", list_voices)
+    app.router.add_get("/provider", provider_info)
+    app.router.add_post("/provider", provider_switch)
     app.router.add_get("/memory", memory_stats)
     app.router.add_get("/memory/dialog", dialog_memory)
     app.router.add_post("/memory/flush", memory_flush)

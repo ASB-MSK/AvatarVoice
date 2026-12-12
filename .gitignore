@@ -18,3 +18,4 @@ recordings/
 models/
 *.bak-*
 .qwen/
+server.py.predeploy
