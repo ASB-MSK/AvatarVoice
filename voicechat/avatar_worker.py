@@ -22,7 +22,7 @@ import math
 import queue
 import threading
 import time
-from typing import Callable
+from typing import Callable, Optional
 
 import numpy as np
 import torch
@@ -46,6 +46,23 @@ def _shaped_pink_noise(n_samples: int, sample_rate: int = 16000,
     target_rms = 10.0 ** (level_dbfs / 20.0)
     pink *= target_rms / (rms + 1e-12)
     return pink
+
+
+def normalize_block(pixels: torch.Tensor, stretch: bool = False) -> np.ndarray:
+    """[k, 3, H, W] float in [-1, 1] -> [k, H, W, 3] uint8.
+
+    Fixed [-1, 1] -> [0, 255] mapping (stretch=False): every block uses the same
+    scale, so the conversion can never introduce a block-to-block brightness
+    shift. The legacy per-block min/max stretch (stretch=True) is kept only for
+    A/B renders. NOTE: measured on this model the decoder saturates to exactly
+    [-1, 1] every block (min/max std = 0), so the two are numerically identical
+    here — this is a correctness/robustness change, not a measured seam fix."""
+    vid = pixels.detach().clamp(-1, 1).float().cpu()
+    if stretch:
+        vid = (vid - vid.min()) / (vid.max() - vid.min() + 1e-8) * 255.0
+    else:
+        vid = (vid + 1.0) * 127.5
+    return vid.permute(0, 2, 3, 1).contiguous().round().to(torch.uint8).numpy()
 
 
 class AvatarWorker(threading.Thread):
@@ -93,6 +110,12 @@ class AvatarWorker(threading.Thread):
         # wav2vec started in an older epoch is dropped instead of scheduled.
         self._sched_lock = threading.Lock()
         self._tts_epoch = 0
+        # Live portrait swap (admin photo upload): set by
+        # set_reference_live(), consumed by the generation loop at the next
+        # in-stream reanchor — same thread as encoding, so no lock needed.
+        # Fixes "voice updates immediately but the face stays old until the
+        # page is reloaded" (user report 10.12).
+        self._pending_ref: "torch.Tensor | None" = None
         # Pink-noise "room tone" features — computed once in _warmup, read in
         # _features_from_feat_ring. Keeps the avatar's mouth quiet during idle
         # by feeding in-distribution noise features instead of zeros.
@@ -119,6 +142,18 @@ class AvatarWorker(threading.Thread):
     @property
     def warmup_done(self) -> bool:
         return self._warmup_done.is_set()
+
+    def set_reference_live(self, tensor):
+        """Swap the portrait without waiting for a new session.
+
+        The generation loop consumes the swap at the next in-stream reanchor
+        (from the worker's own thread — no race with the encoder state). An
+        idle worker just picks the tensor up at the next session start via
+        the existing self.avatar_ref read."""
+        if tensor is None:
+            return
+        self.avatar_ref = tensor
+        self._pending_ref = tensor
 
     def start_session(self, uv_ring, af_ring, pcm_ring, out_q, now_fn,
                       playhead_fn=None, on_reanchor=None):
@@ -149,11 +184,15 @@ class AvatarWorker(threading.Thread):
             self._session_end.clear()
             self._session_ready.set()
 
-    def submit_tts(self, phrase: str, pcm_16k: np.ndarray) -> None:
+    def submit_tts(self, phrase: str, pcm_16k: np.ndarray,
+                   pcm_48k: Optional[np.ndarray] = None) -> None:
         """Called from reply_pipeline (any thread). Worker thread will run
-        wav2vec on this PCM between blocks and write features+pcm to the rings."""
+        wav2vec on this PCM between blocks and write features+pcm to the rings.
+
+        pcm_48k = whole-phrase audio at the ring rate (48k) for transport; if
+        omitted the worker upsamples pcm_16k once at schedule time."""
         try:
-            self.tts_in_q.put_nowait((phrase, pcm_16k))
+            self.tts_in_q.put_nowait((phrase, pcm_16k, pcm_48k))
         except queue.Full:
             log.warning("tts_in_q full, dropping phrase")
 
@@ -194,7 +233,8 @@ class AvatarWorker(threading.Thread):
             self.af_ring.release_before(t)
 
     def _schedule_phrase(self, epoch: int, phrase: str, feats_np: np.ndarray,
-                         pcm_16k: np.ndarray, w2v_ms: float, tag: str) -> None:
+                         pcm_16k: np.ndarray, w2v_ms: float, tag: str,
+                         pcm_48k: Optional[np.ndarray] = None):
         """Write a wav2vec'd phrase into the rings at the start of the next block the
         worker will generate (anything between playhead and gen_horizon was drawn
         without it). Skipped if a barge-in happened since its wav2vec started."""
@@ -205,7 +245,18 @@ class AvatarWorker(threading.Thread):
             horizon = getattr(self, "gen_horizon", self.playhead())
             target_ts = max(self.af_ring.write_ts, self.pcm_ring.write_ts, horizon)
             self.af_ring.write(feats_np, start_ts=target_ts)
-            self.pcm_ring.write(pcm_16k, start_ts=target_ts)
+            # Transport audio goes into the ring at 48k (full bandwidth, one
+            # clean resample per phrase). Fallback for 2-tuple callers: upsample
+            # the padded 16k once here — still no per-chunk resample in transport.
+            from .tts import resample_to_48k
+            pcm_out = (resample_to_48k(pcm_16k, 16000) if pcm_48k is None
+                       else np.asarray(pcm_48k, dtype=np.float32))
+            n48 = (pcm_16k.size // 640) * 1920  # pcm_16k is frame-padded by caller
+            if pcm_out.size < n48:
+                pcm_out = np.concatenate([pcm_out, np.zeros(n48 - pcm_out.size, dtype=np.float32)])
+            elif pcm_out.size > n48:
+                pcm_out = pcm_out[:n48]
+            self.pcm_ring.write(pcm_out, start_ts=target_ts)
         log.info(f"[{tag}] phrase={phrase[:40]!r} audio={pcm_16k.size/16000:.2f}s "
                  f"w2v={w2v_ms:.0f}ms scheduled@{target_ts:.2f}")
 
@@ -516,9 +567,11 @@ class AvatarWorker(threading.Thread):
         while not self._shutdown.is_set():
             epoch = self._tts_epoch
             try:
-                phrase, pcm_16k = self.tts_in_q.get(timeout=0.1)
+                item = self.tts_in_q.get(timeout=0.1)
             except queue.Empty:
                 continue
+            phrase, pcm_16k = item[0], item[1]
+            pcm_48k = item[2] if len(item) > 2 else None
             try:
                 # Round UP to next whole video frame and zero-pad (keeps the
                 # trailing consonant on short phrases).
@@ -538,7 +591,8 @@ class AvatarWorker(threading.Thread):
                 # main worker's default stream.
                 feats_np = feats[0].float().cpu().numpy()
                 ms = (time.perf_counter() - tt) * 1000
-                self._schedule_phrase(epoch, phrase, feats_np, pcm_16k, ms, "wav2vec-thread")
+                self._schedule_phrase(epoch, phrase, feats_np, pcm_16k, ms, "wav2vec-thread",
+                                      pcm_48k=pcm_48k)
             except Exception:
                 log.exception("[wav2vec-thread] phrase processing failed")
 
@@ -549,9 +603,11 @@ class AvatarWorker(threading.Thread):
         af = self.af
         while True:
             try:
-                phrase, pcm_16k = self.tts_in_q.get_nowait()
+                item = self.tts_in_q.get_nowait()
             except queue.Empty:
                 return
+            phrase, pcm_16k = item[0], item[1]
+            pcm_48k = item[2] if len(item) > 2 else None
             # Round UP to next whole video frame and zero-pad, instead of
             # truncating. Truncating dropped up to 40 ms of trailing audio
             # (often the final consonant of a short phrase).
@@ -583,12 +639,26 @@ class AvatarWorker(threading.Thread):
             horizon = getattr(self, "gen_horizon", self.playhead())
             target_ts = max(self.af_ring.write_ts, self.pcm_ring.write_ts, horizon)
             self.af_ring.write(feats_np, start_ts=target_ts)
-            self.pcm_ring.write(pcm_16k, start_ts=target_ts)
+            from .tts import resample_to_48k
+            pcm_out = (resample_to_48k(pcm_16k, 16000) if pcm_48k is None
+                       else np.asarray(pcm_48k, dtype=np.float32))
+            self.pcm_ring.write(pcm_out[:n_frames * 1920], start_ts=target_ts)
             log.info(f"[worker-wav2vec] phrase={phrase[:40]!r} audio={pcm_16k.size/16000:.2f}s "
                      f"w2v={ms:.0f}ms scheduled@{target_ts:.2f}")
 
     # Reanchor crossfade length in frames (1 s @ 25 fps).
     REANCHOR_FADE_FRAMES = 25
+    # Block-boundary crossfade: blend the first N frames of each 10-frame block
+    # toward the previous block's last frame to remove the periodic idle "refresh"
+    # spike at every block seam. Motion-adaptive: the blend is gated by the
+    # boundary jump so idle seams (jump ~1) are smoothed fully while continuous
+    # speech motion (jump > ~2) is left untouched — preserves lip-sync (lag and
+    # audio-corr unchanged; scripts/adaptive_boundary_experiment.py). Skipped
+    # during the reanchor fade, which already smooths that transition.
+    BOUNDARY_BLEND_FRAMES = 2
+    BOUNDARY_BLEND_ALPHA = 0.66
+    BOUNDARY_BLEND_OFFSET = 1.2   # jump below this -> full blend
+    BOUNDARY_BLEND_WIDTH = 0.8    # fade the blend out over this jump range
 
     def _emit_pixel_block(self, pixels: torch.Tensor, block_start_ts: float):
         """pixels: [1, k, 3, H, W] float. Normalize to uint8 and push k frames to
@@ -602,11 +672,20 @@ class AvatarWorker(threading.Thread):
 
         If a reanchor crossfade is in progress, blend each frame with the
         captured pre-reanchor last frame on a linear alpha ramp (1 → 0)."""
-        vid = pixels.squeeze(0).detach().clamp(-1, 1).cpu()
-        vid = ((vid - vid.min()) / (vid.max() - vid.min() + 1e-8) * 255.0)
-        vid = vid.permute(0, 2, 3, 1).contiguous().to(torch.uint8).numpy()   # [k, H, W, 3]
+        vid = normalize_block(pixels.squeeze(0))   # [k, H, W, 3] uint8, fixed scale
         dt = 1.0 / 25
+        prev_last = self._last_emitted_frame   # previous block's last frame
+        boundary_gate = 0.0
         for i, frame in enumerate(vid):
+            if (i < self.BOUNDARY_BLEND_FRAMES and prev_last is not None
+                    and prev_last.shape == frame.shape and self._reanchor_fade_remaining == 0):
+                if i == 0:
+                    jump = float(np.abs(frame.astype(np.float32) - prev_last.astype(np.float32)).mean())
+                    boundary_gate = float(np.clip(
+                        1.0 - (jump - self.BOUNDARY_BLEND_OFFSET) / self.BOUNDARY_BLEND_WIDTH, 0.0, 1.0))
+                w = self.BOUNDARY_BLEND_ALPHA * (1.0 - i / self.BOUNDARY_BLEND_FRAMES) * boundary_gate
+                frame = ((1.0 - w) * frame.astype(np.float32)
+                         + w * prev_last.astype(np.float32)).clip(0, 255).astype(np.uint8)
             if (self._reanchor_fade_remaining > 0
                     and self._fade_anchor is not None
                     and self._fade_anchor.shape == frame.shape):
@@ -645,6 +724,7 @@ class AvatarWorker(threading.Thread):
             r_s = af.motion_autoencoder.dec.direction(r_s_lambda)
             s_r_feats_expanded = [f.repeat_interleave(block_size, dim=0) for f in s_r_feats]
             s_r_unsq = s_r.unsqueeze(1)
+        self._pending_ref = None  # fresh session encode supersedes any pending swap
 
         # KV cache: don't reallocate — warmup already created tensors and
         # torch.compile's dynamo cache is keyed on those tensor identities.
@@ -768,6 +848,18 @@ class AvatarWorker(threading.Thread):
 
             with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
                 if do_reanchor:
+                    # Live portrait swap (admin photo upload): re-encode here,
+                    # in the worker thread, so the next primer/fade uses the
+                    # new face without waiting for a page reload.
+                    if self._pending_ref is not None:
+                        with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                            s = self._pending_ref.to(self.device)
+                            s_r, r_s_lambda, s_r_feats = af.encode_image_into_latent(s)
+                            r_s = af.motion_autoencoder.dec.direction(r_s_lambda)
+                            s_r_feats_expanded = [f.repeat_interleave(block_size, dim=0) for f in s_r_feats]
+                            s_r_unsq = s_r.unsqueeze(1)
+                        self._pending_ref = None
+                        log.info("avatar worker: live portrait swap applied at reanchor")
                     # In-stream KV reanchor: run the model like a primer on a
                     # 50-frame window ending at next_block_ts, emit only the
                     # last 10 frames, and update the KV cache with the full

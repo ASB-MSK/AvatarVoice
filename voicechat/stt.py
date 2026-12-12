@@ -31,6 +31,7 @@ import asyncio
 import concurrent.futures
 import logging
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -73,6 +74,37 @@ def _preload_parakeet_cuda_libs():
 
 log = logging.getLogger("af-stt")
 
+# --- Whisper hallucination boilerplate ---------------------------------------
+# Whisper (large-v3 family) was trained on subtitled YouTube videos. On TV
+# audio, music or background voices it "transcribes" credit/outro lines that
+# were never spoken (observed in prod: 'Субтитры создавал DimaTorzok',
+# '¡Suscríbete al canal!'). The silence-based guard (hallucination_silence_
+# threshold) cannot catch these because the clip contains real sound.
+# When the WHOLE transcript matches one of these boilerplate patterns it is
+# dropped to "" — server.py already treats empty text as "no utterance" and
+# stays silent.
+_HALLUCINATION_RE = re.compile(
+    r"^\s*("
+    r"субтитры[^.!?]{0,40}"                       # Субтитры сделал/создавал/синхронизировал ...
+    r"|dima\s*torzok"
+    r"|¡?\s*suscr[ií]b(?:ete|ibe)\b.{0,40}"       # ¡Suscríbete al canal!
+    r"|подписыв(?:ай|ай)тесь\s+на\s+канал.{0,30}"
+    r"|ставь(?:те)?\s+лайк.{0,30}"
+    r"|спасибо\s+за\s+просмотр.{0,30}"
+    r"|переведено\s+сервисом.{0,40}"
+    r"|subtitles?\s+(?:by|done).{0,40}"
+    r")\s*[.!?]*\s*$",
+    re.IGNORECASE,
+)
+
+
+def strip_hallucinations(text: str) -> str:
+    """Return '' when the transcript is a known Whisper boilerplate hallucination."""
+    if text and _HALLUCINATION_RE.match(text):
+        log.info(f"stt: dropped hallucination {text!r}")
+        return ""
+    return text
+
 
 class WhisperSTT:
     def __init__(self, model_id: str = "distil-large-v3", device: str = "cuda:0",
@@ -101,7 +133,7 @@ class WhisperSTT:
         text = "".join(s.text for s in segs).strip()
         dt = (time.perf_counter() - t0) * 1000
         log.info(f"stt: {audio.shape[0]/16000:.2f}s audio -> {dt:.1f}ms  text={text!r}")
-        return text
+        return strip_hallucinations(text)
 
     async def transcribe(self, audio: np.ndarray, language: str = "en") -> str:
         """Audio: f32 PCM mono at 16 kHz."""
@@ -144,7 +176,7 @@ class ParakeetSTT:
         text = self._model.recognize(audio, sample_rate=16000).strip()
         dt = (time.perf_counter() - t0) * 1000
         log.info(f"stt: {audio.shape[0] / 16000:.2f}s audio -> {dt:.1f}ms  text={text!r}")
-        return text
+        return strip_hallucinations(text)
 
     async def transcribe(self, audio: np.ndarray, language: str = "en") -> str:
         """Audio: f32 PCM mono at 16 kHz."""
@@ -207,10 +239,68 @@ class ParakeetMLXSTT:
         text = results[0].text.strip() if results else ""
         dt = (time.perf_counter() - t0) * 1000
         log.info(f"stt: {audio.shape[0]/16000:.2f}s audio -> {dt:.1f}ms  text={text!r}")
-        return text
+        return strip_hallucinations(text)
 
     async def transcribe(self, audio: np.ndarray, language: str = "en") -> str:
         """Audio: f32 PCM mono at 16 kHz."""
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            self._executor, self._blocking_transcribe, audio, language)
+
+
+class WhisperMLXSTT:
+    """Multilingual STT on Apple Silicon: mlx-whisper large-v3-turbo.
+
+    Same interface as WhisperSTT/ParakeetSTT, but language is auto-detected
+    (language=None). `last_language` keeps the detected ISO code of the most
+    recent utterance so the caller can pick a matching TTS voice.
+    """
+
+    def __init__(self, repo: str = "mlx-community/whisper-large-v3-turbo"):
+        import mlx_whisper  # noqa: F401  (fail fast if not installed)
+        log.info(f"loading {repo} (mlx-whisper)")
+        t0 = time.perf_counter()
+        self._repo = repo
+        self.last_language: str | None = None
+        # AF_STT_LANG pins the ASR language. Per-utterance auto-detection keeps
+        # misreading short Russian phrases as English, so the default is "ru";
+        # set AF_STT_LANG=auto to restore detection.
+        _lang = (os.environ.get("AF_STT_LANG") or "ru").strip().lower()
+        self.language: str | None = None if _lang in ("", "auto", "none") else _lang
+        self._executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="af-stt")
+        # warm the weights so the first real utterance isn't a 40 s download/load
+        import mlx.core as mx
+        mlx_whisper.transcribe(
+            np.zeros(16000, dtype=np.float32), path_or_hf_repo=repo,
+            word_timestamps=False, condition_on_previous_text=False,
+            language="en",
+        )
+        log.info(f"loaded in {time.perf_counter()-t0:.2f}s")
+
+    def _blocking_transcribe(self, audio: np.ndarray, language: str | None = None) -> str:
+        import mlx_whisper
+        t0 = time.perf_counter()
+        audio = np.asarray(audio, dtype=np.float32)
+        result = mlx_whisper.transcribe(
+            audio,
+            path_or_hf_repo=self._repo,
+            language=language or self.language,   # None = auto-detect
+            word_timestamps=False,
+            condition_on_previous_text=False,
+            # whisper's own anti-hallucination knob: with >=0.6 s of detected
+            # silence inside the segment, skip decoding it as speech
+            hallucination_silence_threshold=0.6,
+        )
+        text = (result.get("text") or "").strip()
+        self.last_language = result.get("language") or self.last_language
+        dt = (time.perf_counter() - t0) * 1000
+        log.info(f"stt: {audio.shape[0]/16000:.2f}s audio -> {dt:.1f}ms  "
+                 f"lang={self.last_language}  text={text!r}")
+        return strip_hallucinations(text)
+
+    async def transcribe(self, audio: np.ndarray, language: str | None = None) -> str:
+        """Audio: f32 PCM mono at 16 kHz. language=None -> auto-detect."""
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
             self._executor, self._blocking_transcribe, audio, language)

@@ -12,3 +12,9 @@ logs/
 compiled_models/
 *.pt2
 .run/
+
+# ASB: session media & backups stay out of the repo
+recordings/
+models/
+*.bak-*
+.qwen/

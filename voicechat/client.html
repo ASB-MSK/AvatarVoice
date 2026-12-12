@@ -2,6 +2,9 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#111">
+<meta name="mobile-web-app-capable" content="yes">
 <title>AvatarForcing voice chat (demo)</title>
 <style>
   body { font-family: -apple-system, system-ui, sans-serif; margin: 2rem; background: #111; color: #eee; }
@@ -46,6 +49,8 @@
   }
   @keyframes spin { to { transform: rotate(360deg); } }
   .overlay.hidden { display: none; }
+  #unlock { position: absolute; inset: 0; z-index: 2; display: none; align-items: center; justify-content: center; }
+  #unlock button { font: 1rem ui-monospace, monospace; padding: 14px 22px; border-radius: 14px; border: 1px solid #8fe; background: rgba(0,20,10,.85); color: #8fe; cursor: pointer; }
   #chat { width: 820px; margin-top: 1rem; max-height: 340px; overflow-y: auto;
           background: #0b0b10; border: 1px solid #222; border-radius: 6px;
           padding: 10px 14px; font-size: .95rem; line-height: 1.45;
@@ -91,6 +96,39 @@
                      min-width: 0; }
   .section:not(.collapsed) .twisty .preview { display: none; }
   .section.collapsed #chat, .section.collapsed #log { display: none; }
+
+  /* ---------- mobile / phone layout ---------- */
+  @media (max-width: 700px), (pointer: coarse) and (max-width: 1024px) {
+    body { margin: 0; padding: calc(env(safe-area-inset-top) + .6rem) .6rem
+                         calc(env(safe-area-inset-bottom) + 1rem) .6rem;
+           -webkit-text-size-adjust: 100%; }
+    h1 { font-size: 1.05rem; line-height: 1.35; margin: .2rem 0 .5rem; }
+    .backend { font-size: .7em; }
+    .pill { margin-left: 4px; }
+    #picker { gap: 8px; margin: 8px 0; }
+    #picker .label { font-size: .8rem; }
+    #avatar-name { flex: 1 1 100px; min-width: 0; }
+    #thumbs { display: flex; gap: 6px; overflow-x: auto; -webkit-overflow-scrolling: touch;
+              padding-bottom: 2px; max-width: 100%; }
+    .thumb, #thumbs img, #thumbs .thumb-wrap { flex: 0 0 auto; }
+    .row { flex-direction: column; gap: .6rem; align-items: stretch; }
+    .row > div { width: 100%; min-width: 0; }
+    .vwrap, video { width: 100% !important; height: auto !important;
+                    aspect-ratio: 1 / 1; max-height: 62vh; }
+    #local { max-height: 34vh; }
+    .big-stats { flex-direction: row; flex-wrap: wrap; gap: 6px; margin-top: .4rem; }
+    .stat { flex: 1 1 32%; min-width: 0; padding: 6px 8px; }
+    .stat .num { font-size: 1.05rem; }
+    .stat .label2 { font-size: .62rem; letter-spacing: .04em; }
+    .big-stats > div[style*="justify-content:space-between"],
+    .big-stats > div[style*="gap:8px"] { flex: 1 1 100%; }
+    button { min-height: 44px; padding: .55rem .9rem; font-size: 1rem; }
+    #start, #stop { flex: 1; }
+    .twisty, #chat, #log { max-width: 100%; width: 100% !important; }
+    #chat { max-height: 45vh; }
+    #log { max-height: 30vh; font-size: .75rem; }
+    #panel { width: 100%; max-width: 100%; right: 0; left: 0; border-radius: 0 0 8px 8px; }
+  }
 </style>
 </head>
 <body>
@@ -145,6 +183,7 @@
         <div class="spinner"></div>
         <div>waiting for avatar…</div>
       </div>
+      <div id="unlock"><button id="unlock-btn">🔊 Нажмите, чтобы включить голос</button></div>
     </div>
   </div>
   <div class="big-stats">
@@ -161,6 +200,9 @@
     <div style="display:flex; align-items:center; gap:8px; padding-top:2px;">
       <label style="font-size:.85rem; color:#9cf; display:flex; align-items:center; gap:6px;">
         <input type="checkbox" id="mute-mic"> mute mic
+      </label>
+      <label style="font-size:.85rem; color:#f88; display:flex; align-items:center; gap:6px;">
+        <input type="checkbox" id="rec"> ⏺ Записывать
       </label>
     </div>
   </div>
@@ -352,6 +394,8 @@ async function start(){
     const el = document.getElementById('remote');
     if (!el.srcObject) el.srcObject = new MediaStream();
     el.srcObject.addTrack(ev.track);
+    tryPlayRemote();
+    maybeStartRec();
   };
 
   pc.onconnectionstatechange = () => {
@@ -385,6 +429,7 @@ async function start(){
   const answer = await resp.json();
   await pc.setRemoteDescription(answer);
   log('answered');
+  setTimeout(maybeStartRec, 3000);  // fallback if a track event was missed
 
   // Stats poll
   let _lastABytes = 0, _lastT = 0;
@@ -414,11 +459,139 @@ async function start(){
   }, 1000);
 }
 
+// Android Chrome blocks autoplay of an element carrying an unmuted audio
+// track, even after user activation elsewhere; without an explicit play()
+// attempt the remote video sits paused forever (packets arrive, nothing
+// renders). Try to start it, and surface a tap-to-unmute button on failure.
+function tryPlayRemote(){
+  const el = document.getElementById('remote');
+  if (!el.srcObject) return;
+  const p = el.play();
+  if (p && p.catch) p.catch(() => {
+    document.getElementById('unlock').style.display = 'flex';
+  });
+}
+document.getElementById('unlock').addEventListener('click', () => {
+  const el = document.getElementById('remote');
+  const p = el.play();
+  if (p) p.then(() => { document.getElementById('unlock').style.display = 'none'; }).catch(() => {});
+});
+// Any tap anywhere can serve as the user gesture; retry quietly.
+document.addEventListener('pointerdown', () => {
+  const el = document.getElementById('remote');
+  if (el.srcObject && el.paused) tryPlayRemote();
+  if (recCtx && recCtx.state === 'suspended') recCtx.resume().catch(() => {});
+  if (!rec && document.getElementById('rec').checked) maybeStartRec();
+});
+document.addEventListener('visibilitychange', () => {
+  // Mobile browsers suspend AudioContext when the tab is hidden; the recorder
+  // would freeze too. Resume on return, and retry a missed start.
+  if (!document.hidden && recCtx && recCtx.state === 'suspended') {
+    recCtx.resume().catch(() => {});
+  }
+  if (!rec && document.getElementById('rec').checked) maybeStartRec();
+});
+document.getElementById('remote').addEventListener('playing', () => {
+  document.getElementById('unlock').style.display = 'none';
+});
+
+// ---- dialogue recording: mixes user mic + avatar audio, adds avatar video;
+// on stop the webm is uploaded to the server (recordings/ dir), with a
+// browser-download fallback if the upload fails ----
+let rec = null, recCtx = null, recChunks = [];
+function recPickMime(){
+  for (const m of ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm']){
+    if (window.MediaRecorder && MediaRecorder.isTypeSupported(m)) return m;
+  }
+  return '';
+}
+function maybeStartRec(){
+  if (rec || !document.getElementById('rec').checked) return;
+  const rs = document.getElementById('remote').srcObject;
+  const mic = localStream && localStream.getAudioTracks()[0];
+  if (!rs || !mic) return;
+  const vid = rs.getVideoTracks()[0], aud = rs.getAudioTracks()[0];
+  if (!vid || !aud) return;   // wait until both avatar tracks have arrived
+  try {
+    recCtx = new AudioContext();
+    const dest = recCtx.createMediaStreamDestination();
+    recCtx.createMediaStreamSource(new MediaStream([mic])).connect(dest);
+    recCtx.createMediaStreamSource(new MediaStream([aud])).connect(dest);
+    const stream = new MediaStream([vid, ...dest.stream.getAudioTracks()]);
+    const mime = recPickMime();
+    rec = new MediaRecorder(stream, mime
+      ? { mimeType: mime, videoBitsPerSecond: 2500000 } : undefined);
+    recChunks = [];
+    rec.ondataavailable = e => { if (e.data && e.data.size) recChunks.push(e.data); };
+    rec.onstop = saveRecording;
+    rec.start(10000);   // 10s slices: a killed tab loses at most the last slice
+    recCtx.resume().catch(() => {});
+    log('⏺ запись начата');
+  } catch(e){
+    log('Ошибка записи: ' + e.message);
+    if (recCtx) { recCtx.close().catch(() => {}); recCtx = null; }
+    rec = null;
+  }
+}
+function stopRec(){
+  if (rec && rec.state !== 'inactive') rec.stop();  // upload happens in onstop
+  else rec = null;
+}
+async function saveRecording(){
+  const blob = new Blob(recChunks, { type: (rec && rec.mimeType) || 'video/webm' });
+  recChunks = [];
+  rec = null;
+  if (recCtx) { recCtx.close().catch(() => {}); recCtx = null; }
+  if (!blob.size) { log('Запись пуста — не сохранена'); return; }
+  const name = 'dialog_' + (selectedAvatarId || 'avatar') + '_' +
+               new Date().toISOString().slice(0, 19).replace(/[:]/g, '-') + '.webm';
+  log('Запись ' + (blob.size / 1048576).toFixed(1) + ' МБ, сохраняю на сервер…');
+  const dl = (b, fname) => {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(b);
+    a.download = fname;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 30000);
+  };
+  let savedFile = '';
+  try {
+    const r = await fetch('/recording?name=' + encodeURIComponent(name), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: blob,
+    });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const j = await r.json().catch(() => ({}));
+    savedFile = j.file || '';
+    log('Сохранено на Mac: ' + (savedFile.split('/').pop() || name));
+  } catch(e) {
+    log('Не удалось загрузить на Mac (' + e.message + ') — сохраняю файл в браузер');
+  }
+  if (savedFile.endsWith('.mp4')) {
+    try {
+      const fr = await fetch('/' + savedFile);
+      if (!fr.ok) throw new Error('HTTP ' + fr.status);
+      log('Скачиваю MP4 на телефон…');
+      dl(await fr.blob(), savedFile.split('/').pop());
+      return;
+    } catch(e) {
+      log('MP4 не получился (' + e.message + ') — скачиваю webm');
+    }
+  }
+  dl(blob, name);
+}
+document.getElementById('rec').onchange = (e) => {
+  if (e.target.checked) maybeStartRec(); else stopRec();
+};
+
 function stop(){
+  stopRec();
   if (pc) { pc.close(); pc = null; }
   if (localStream) { localStream.getTracks().forEach(t => t.stop()); localStream = null; }
   document.getElementById('local').srcObject = null;
   document.getElementById('remote').srcObject = null;
+  document.getElementById('unlock').style.display = 'none';
   // Pre-session look: blank off-white video area, no overlay/spinner/placeholder.
   document.getElementById('overlay').classList.add('hidden');
   document.getElementById('start').disabled = false;

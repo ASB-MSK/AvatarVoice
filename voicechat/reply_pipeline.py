@@ -18,15 +18,17 @@ _sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)
 import numpy as np
 import torch
 
+from voicechat import rag
+from voicechat import vision
 from voicechat.llm import VLLMClient
-from voicechat.tts import PhononTTS, resample_24k_to_16k
+from voicechat.tts import PhononTTS, resample_to_16k, resample_to_48k
 from voicechat.rings import AudioRing, FeatureRing
 
 log = logging.getLogger("af-reply")
 
 
 import re as _re
-_SPEAKABLE = _re.compile(r"[A-Za-z0-9]")
+_SPEAKABLE = _re.compile(r"[A-Za-z0-9\u0400-\u04FF]")
 # Strip emoji + pictographic symbols before TTS. Phonon ignores them, but
 # other TTS engines sometimes vocalize the emoji name ("sparkle emoji"),
 # which is never what you want in a voice chat. Coverage: Misc Symbols
@@ -36,9 +38,66 @@ _EMOJI = _re.compile(
     r"[\U0001F000-\U0001FFFF☀-➿️‍]+"
 )
 
+# Markdown -> plain speech. Страховка: LLM не должен давать разметку в
+# репликах, но "**привет**" или "[ссылка](url)" иначе уходят в TTS как
+# артефакты чтения вслух.
+_MD_LINK = _re.compile(r"\[([^\]]+)\]\([^)]*\)")
+_MD_MARK = _re.compile(r"[*_`]{1,3}")
+_MD_HEAD = _re.compile(r"^\s*#{1,6}\s+", _re.M)
+_MD_BULLET = _re.compile(r"^\s*[-•]\s+", _re.M)
+
+# Vision intent: user asks what the avatar sees / how they look. RU+EN,
+# case-insensitive, searched anywhere in the STT text (filler words and
+# punctuation around the phrase are fine; commas between words tolerated).
+_VISION_TRIGGERS = [
+    r"что[\s,]+(?:ты[\s,]+)?(?:сейчас[\s,]+)?(?:видишь|видишь[\s,]+ли[\s,]+ты)",
+    r"как[\s,]+я[\s,]+(?:выгляжу|себе[\s,]+выгляжу)",
+    r"что[\s,]+на[\s,]+мне",
+    r"опи[шс]\w*[\s,]+(?:мне[\s,]+)?(?:меня|мо[её]|себя|как[\s,]+я)",
+    r"что[\s,]+вокруг",
+    r"видишь[\s,]+меня",
+    r"ты[\s,]+(?:меня[\s,]+|сейчас[\s,]+)?видишь",
+    r"что[\s,]+я[\s,]+(?:сейчас[\s,]+)?(?:делаю|показыва|держу)",
+    r"(?:посмотри|взгляни)[\s,]+(?:ещ[её]+\s+раз[\s,]+)?(?:на[\s,]+)?(?:меня|мо[её]|как|что)",
+    r"(?:на|перед|в|через)[\s,]+камер",
+    r"выражение[\s,]+лица",
+    r"мимик",
+    r"what[\s,]+do[\s,]+you[\s,]+see",
+    r"how[\s,]+do[\s,]+i[\s,]+look",
+    r"what[\s,]+am[\s,]+i[\s,]+doing",
+    r"look[\s,]+at[\s,]+me",
+]
+_VISION_RE = _re.compile("|".join(f"(?:{p})" for p in _VISION_TRIGGERS), _re.IGNORECASE)
+
+# Единая громкость всех движков (Silero/Kokoro/Qwen3/Phonon играют разно).
+_TARGET_RMS = float(_os.environ.get("AF_TTS_RMS_TARGET", "0.135"))
+
 
 def _strip_emoji(text: str) -> str:
     return _EMOJI.sub("", text)
+
+
+def _clean_for_tts(text: str) -> str:
+    out = _MD_LINK.sub(r"\1", text)
+    out = _MD_HEAD.sub("", out)
+    out = _MD_BULLET.sub("", out)
+    out = _MD_MARK.sub("", out)
+    return _strip_emoji(out)
+
+
+def _normalize_rms(audio: np.ndarray, target: float | None = None) -> np.ndarray:
+    """Bring any engine's phrase to a common loudness, then peak-limit at -0.09 dBFS."""
+    if audio.size == 0:
+        return audio
+    t = _TARGET_RMS if target is None else target
+    rms = float(np.sqrt(np.mean(audio.astype(np.float64) ** 2)))
+    if rms < 1e-6:
+        return audio
+    out = audio * max(0.25, min(4.0, t / rms))
+    peak = float(np.max(np.abs(out)))
+    if peak > 0.99:
+        out = out * (0.99 / peak)
+    return out.astype(np.float32)
 
 async def speak_phrase(
     phrase: str,
@@ -50,23 +109,28 @@ async def speak_phrase(
     device: str = "cuda",
     worker=None,   # AvatarWorker: if set, delegate wav2vec to worker thread
 ) -> None:
-    """Synthesize `phrase` → resample 24k→16k → submit to avatar worker for wav2vec + ring writes."""
+    """Synthesize `phrase` → normalize → 16k (wav2vec) + native-rate 48k (transport).
+
+    Кольцо pcm_ring теперь 48 кГц: в него уходит один раз пересэмплированный
+    whole-phrase сигнал, а не 16 кГц, который транспорт досчитывал бы на 20-мс
+    чанки (полоса 8 кГц + щелчки на стыках). 16k нужен только wav2vec-энкодеру.
+    """
     if not _SPEAKABLE.search(phrase):
         log.info(f"skipping non-speakable phrase: {phrase!r}")
         return
-    # Strip emojis before TTS. Phonon ignores them silently; other backends
-    # (e.g. some NeMo / piper configurations) vocalize them as the emoji
-    # name. Belt-and-suspenders defensive hygiene.
-    phrase_tts = _strip_emoji(phrase).strip() or phrase
+    # Strip emojis/markdown before TTS (belt-and-suspenders defensive hygiene).
+    phrase_tts = _clean_for_tts(phrase).strip() or phrase
     chunks = []
     async for c in tts.stream(phrase_tts):
         chunks.append(c)
     if not chunks:
         return
-    audio_24k = np.concatenate(chunks)
-    audio_16k = resample_24k_to_16k(audio_24k)
+    audio_f32 = _normalize_rms(np.concatenate(chunks))
+    src_sr = getattr(tts, "last_sample_rate", None) or getattr(tts, "sample_rate", 24000)
+    audio_16k = resample_to_16k(audio_f32, src_sr)
+    audio_48k = resample_to_48k(audio_f32, src_sr)
     if worker is not None:
-        worker.submit_tts(phrase, audio_16k)
+        worker.submit_tts(phrase, audio_16k, audio_48k)
         log.info(f"phrase={phrase[:60]!r} audio={audio_16k.size/16000:.2f}s  (submitted to worker)")
         return
 
@@ -75,6 +139,7 @@ async def speak_phrase(
     if n_video_frames <= 0:
         return
     audio_16k = audio_16k[:n_video_frames * 640]
+    audio_48k = audio_48k[:n_video_frames * 1920]
     t0 = time.perf_counter()
     audio_tensor = torch.from_numpy(audio_16k).unsqueeze(0).to(device)
     with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
@@ -83,9 +148,46 @@ async def speak_phrase(
     t_wav2vec = (time.perf_counter() - t0) * 1000
     target_ts = max(feat_ring.write_ts, pcm_ring.write_ts, now_fn())
     feat_ring.write(feats_np, start_ts=target_ts)
-    pcm_ring.write(audio_16k, start_ts=target_ts)
+    pcm_ring.write(audio_48k, start_ts=target_ts)
     log.info(f"phrase={phrase[:60]!r} audio={audio_16k.size/16000:.2f}s  "
              f"wav2vec={t_wav2vec:.0f}ms  scheduled@{target_ts:.2f}")
+
+
+async def _rag_context(user_text: str, avatar_id: str = "") -> str:
+    """Retrieve the avatar's own KB excerpts for this turn; "" when nothing fits.
+
+    Runs in a thread so the ~100 ms embed call never blocks the event loop
+    (audio transport keeps streaming). Any RAG failure degrades to a normal
+    reply without context. A KB belongs to exactly one avatar: others get "".
+    """
+    t0 = time.perf_counter()
+    try:
+        ctx = await asyncio.to_thread(rag.build_context, user_text, avatar_id)
+    except Exception:
+        log.warning("rag: retrieve failed; replying without context", exc_info=True)
+        return ""
+    dt = (time.perf_counter() - t0) * 1000
+    log.info(f"rag: {str(len(ctx)) + ' chars' if ctx else 'no context'} in {dt:.0f}ms")
+    return ctx
+
+
+async def _vision_context(user_text: str, raw_frame: np.ndarray | None) -> str | None:
+    """Describe the webcam frame when the user asks what the avatar sees.
+
+    Same pattern as _rag_context: thread offload, degrade to no context on
+    any failure (the avatar then honestly says it can't see, normal path).
+    """
+    if raw_frame is None or not _VISION_RE.search(user_text):
+        return None
+    t0 = time.perf_counter()
+    try:
+        obs = await asyncio.to_thread(vision.describe_scene, raw_frame)
+    except Exception:
+        log.warning("vision: describe failed; replying without context", exc_info=True)
+        return None
+    dt = (time.perf_counter() - t0) * 1000
+    log.info(f"vision: {str(len(obs)) + ' chars' if obs else 'no description'} in {dt:.0f}ms")
+    return obs
 
 
 async def reply_pipeline(
@@ -99,6 +201,8 @@ async def reply_pipeline(
     device: str = "cuda",
     worker=None,
     on_phrase: Callable[[str], None] | None = None,
+    raw_frame: np.ndarray | None = None,
+    avatar_id: str = "",
 ) -> None:
     """LLM → TTS → submit audio to avatar worker (wav2vec runs there).
 
@@ -107,6 +211,8 @@ async def reply_pipeline(
     actually say — even if a barge-in cancels mid-reply.
     """
     log.info(f"reply_pipeline: user={user_text!r}")
+    rag_context = await _rag_context(user_text, avatar_id)
+    vision_context = await _vision_context(user_text, raw_frame)
     batcher = VLLMClient.phrase_batcher()
     t0 = time.perf_counter()
     first_phrase_t = None
@@ -124,7 +230,7 @@ async def reply_pipeline(
                 log.exception("on_phrase callback failed")
 
     try:
-        async for frag in llm.stream(user_text):
+        async for frag in llm.stream(user_text, rag_context=rag_context, vision_context=vision_context):
             for phrase in batcher(frag):
                 await _handle(phrase)
         for phrase in batcher.flush():

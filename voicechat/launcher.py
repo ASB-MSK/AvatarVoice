@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import os
 import platform
+import re
 import shutil
 import signal
 import subprocess
@@ -21,7 +22,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 RUN = ROOT / ".run"                                   # pid files + llm log
 MAC = sys.platform == "darwin" and platform.machine() == "arm64"
-LLM_MODEL = "mlx-community/Qwen3-4B-Instruct-2507-4bit" if MAC else "cyankiwi/Qwen3-4B-Instruct-2507-AWQ-4bit"
+# A full AF_LLM_BASE_URL pointing away from localhost = external LLM (e.g.
+# TokenPlan cloud): no local model is loaded, the sidecar is not started.
+_ext_base = os.environ.get("AF_LLM_BASE_URL", "").strip()
+remote_llm = bool(re.match(r"https?://", _ext_base)) and \
+    not re.match(r"https?://(localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(:|/)", _ext_base)
+LLM_MODEL = (os.environ.get("AF_LLM_MODEL") if remote_llm else None) or \
+    os.environ.get("AF_LLM_MODEL_LOCAL") or (
+    "Qwen4-35B-A3B-4bit" if MAC
+    else "cyankiwi/Qwen3-4B-Instruct-2507-AWQ-4bit")
 
 TTY = sys.stdout.isatty()
 BOLD, DIM, GREEN, YELLOW, RED, CYAN, RESET = (("\033[1m", "\033[2m", "\033[32m", "\033[33m", "\033[31m",
@@ -130,11 +139,11 @@ def terminate(proc_or_pid, name, timeout=15):
     (RUN / f"{name}.pid").unlink(missing_ok=True)
 
 
-def start(name, cmd, log: Path, env=None):
+def start(name, cmd, log: Path, env=None, cwd=None):
     RUN.mkdir(exist_ok=True)
     log.parent.mkdir(exist_ok=True)
     f = open(log, "w")
-    p = subprocess.Popen(cmd, cwd=ROOT, stdout=f, stderr=subprocess.STDOUT, env={**os.environ, **(env or {})},
+    p = subprocess.Popen(cmd, cwd=cwd or ROOT, stdout=f, stderr=subprocess.STDOUT, env={**os.environ, **(env or {})},
                          start_new_session=True)
     (RUN / f"{name}.pid").write_text(str(p.pid))
     return p
@@ -199,16 +208,27 @@ def cmd_run(args):
     signal.signal(signal.SIGTERM, shutdown)
 
     llm_log = ROOT / "logs" / "llm.log"
-    if http_ok(llm_url):
+    if remote_llm:
+        ok(f"LLM: external endpoint {DIM}{_ext_base}{RESET} {DIM}(local model not loaded){RESET}")
+    elif http_ok(llm_url):
         ok(f"LLM server already running on port {args.llm_port} {DIM}(reusing it){RESET}")
     else:
         if MAC:
-            cmd = [str(ROOT / ".venv-llm" / "bin" / "mlx_lm.server"), "--model", LLM_MODEL,
-                   "--port", str(args.llm_port), "--prompt-cache-size", "1"]
+            # Local (non-HF-id) checkpoints like Qwen4 live in ~/.avatarvoice/models
+            # and need the pinned mlx build in venv-qwen4; run with cwd=models so the
+            # relative dir name is what /v1/models reports back as the model id.
+            model_dir = ROOT.parent / "models" / LLM_MODEL
+            q4_venv = ROOT.parent / "venv-qwen4" / "bin" / "mlx_lm.server"
+            local = model_dir.is_dir() and q4_venv.exists()
+            server = str(q4_venv) if local else str(ROOT / ".venv-llm" / "bin" / "mlx_lm.server")
+            cmd = [server, "--model", LLM_MODEL, "--port", str(args.llm_port),
+                   "--prompt-cache-size", "2" if local else "1"]
+            llm_cwd = model_dir.parent if local else ROOT
         else:
             cmd = [str(ROOT / ".venv-llm" / "bin" / "vllm"), "serve", LLM_MODEL, "--port", str(args.llm_port),
                    "--max-model-len", "4096", "--gpu-memory-utilization", str(args.llm_gpu_fraction)]
-        procs.append(("llm", start("llm", cmd, llm_log)))
+            llm_cwd = ROOT
+        procs.append(("llm", start("llm", cmd, llm_log, cwd=llm_cwd)))
         if not wait_ready(procs[-1][1], llm_url, f"LLM ({LLM_MODEL})", llm_log, timeout=600,
                           hint="Check the log above; on Linux, vLLM needs ~13 GB of free GPU memory."):
             shutdown()
@@ -217,7 +237,15 @@ def cmd_run(args):
     procs.append(("server", start("server", [sys.executable, "-u", "voicechat/server.py", "--port", str(args.port)],
                                   ROOT / "logs" / "server-stdout.log",
                                   env={"AF_LLM_MODEL": LLM_MODEL,
-                                       "AF_LLM_BASE_URL": f"http://localhost:{args.llm_port}/v1"})))
+                                       "AF_LLM_BASE_URL": _ext_base if remote_llm
+                                       else f"http://localhost:{args.llm_port}/v1",
+                                       "AF_LLM_API_KEY": os.environ.get("AF_LLM_API_KEY", ""),
+                                       # Qwen4 streams only thinking tokens unless told otherwise
+                                       "AF_LLM_EXTRA_PAYLOAD": os.environ.get(
+                                           "AF_LLM_EXTRA_PAYLOAD",
+                                           "{}" if remote_llm else
+                                           ('{"chat_template_kwargs": {"enable_thinking": false}}'
+                                            if MAC else "{}"))})))
     first_run = not (ROOT / ".inductor_cache").exists()
     label = "Avatar + speech models (first start compiles kernels, ~1 min)" if first_run else "Avatar + speech models"
     if not wait_ready(procs[-1][1], f"{app_url}/avatars", label, srv_log, timeout=900):
@@ -289,7 +317,7 @@ def cmd_uninstall(args):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="avatarvoice", description="Real-time voice chat with a lip-synced avatar")
     ap.add_argument("--port", type=int, default=int(os.environ.get("AF_PORT", 8082)))
-    ap.add_argument("--llm-port", type=int, default=8000)
+    ap.add_argument("--llm-port", type=int, default=int(os.environ.get("AF_LLM_PORT", "8001" if MAC else "8000")))
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="start the LLM + voice servers and open the browser")
     r.add_argument("--no-browser", action="store_true")

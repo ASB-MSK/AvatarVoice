@@ -125,9 +125,11 @@ class MLXAvatarWorker(AvatarWorker):
         while True:
             epoch = self._tts_epoch
             try:
-                phrase, pcm_16k = self.tts_in_q.get_nowait()
+                item = self.tts_in_q.get_nowait()
             except queue.Empty:
                 return
+            phrase, pcm_16k = item[0], item[1]
+            pcm_48k = item[2] if len(item) > 2 else None
             try:
                 n_frames = max(1, (pcm_16k.size + 639) // 640)
                 n_samples_needed = n_frames * 640
@@ -138,7 +140,8 @@ class MLXAvatarWorker(AvatarWorker):
                 tt = time.perf_counter()
                 feats_np = np.array(self.pipe.audio_features(pcm_16k, n_frames, normalize=False)[0])
                 ms = (time.perf_counter() - tt) * 1000
-                self._schedule_phrase(epoch, phrase, feats_np, pcm_16k, ms, "wav2vec")
+                self._schedule_phrase(epoch, phrase, feats_np, pcm_16k, ms, "wav2vec",
+                                      pcm_48k=pcm_48k)
             except Exception:
                 log.exception("[wav2vec] phrase processing failed")
 
